@@ -4,7 +4,7 @@
  */
 
 import React from 'react';
-import { Menu, Flame, Building } from 'lucide-react';
+import { Menu, Database, Building } from 'lucide-react';
 import { useAuth } from '../lib/authContext';
 import { isFirebaseConfigured } from '../lib/firebase';
 
@@ -48,7 +48,7 @@ export const Header: React.FC<HeaderProps> = ({
           </div>
         </div>
 
-        {/* Right: Firebase status */}
+        {/* Right: Database status */}
         <div className="flex items-center gap-2 sm:gap-3">
           <button
             onClick={onOpenFirebaseSetup}
@@ -58,9 +58,9 @@ export const Header: React.FC<HeaderProps> = ({
                 : 'bg-amber-50 text-amber-800 border-amber-200 hover:bg-amber-100'
             }`}
           >
-            <Flame className="w-3.5 h-3.5 shrink-0" />
+            <Database className="w-3.5 h-3.5 shrink-0" />
             <span className="hidden sm:inline">
-              {configured ? 'Firebase: เชื่อมต่อแล้ว' : 'ตั้งค่า Firebase'}
+              {configured ? 'ฐานข้อมูล: เชื่อมต่อแล้ว' : 'ตั้งค่าฐานข้อมูล'}
             </span>
             <span className="sm:hidden">{configured ? 'Online' : 'Setup'}</span>
           </button>

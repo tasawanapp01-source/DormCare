@@ -2,59 +2,459 @@ rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
 
-    // Helper functions
+    // Global safety net: deny everything by default unless explicitly matched
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // =========================================================================
+    // Core Validation Helpers
+    // =========================================================================
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
     function isValidId(id) {
-      return id is string && id.size() <= 128;
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_.:-]+$');
     }
 
-    // System configuration and metadata
-    match /systemConfig/{docId} {
-      allow read, write: if true;
+    function isValidTimestampOrIso(val) {
+      return val is timestamp || (val is string && val.size() >= 10 && val.size() <= 40);
     }
 
-    // Users collection - Direct database read, create, update, delete
+    function isValidPropertyIdList(listVal) {
+      return listVal is list &&
+        listVal.size() <= 50 &&
+        (listVal.size() == 0 || (listVal[0] is string && listVal[0].size() <= 128));
+    }
+
+    // =========================================================================
+    // Schema Blueprints (Strict Types, Bounds & No Ghost Fields)
+    // =========================================================================
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll(['uid', 'displayName', 'role', 'propertyIds', 'isActive', 'createdAt']) &&
+        data.keys().hasOnly([
+          'uid', 'username', 'email', 'password', 'displayName', 'role', 'propertyIds',
+          'phone', 'building', 'floor', 'roomId', 'isActive', 'createdAt', 'updatedAt'
+        ]) &&
+        data.uid is string && data.uid == userId &&
+        data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120 &&
+        data.role in ['admin', 'staff', 'resident'] &&
+        isValidPropertyIdList(data.propertyIds) &&
+        data.isActive is bool &&
+        isValidTimestampOrIso(data.createdAt) &&
+        (!('updatedAt' in data) || isValidTimestampOrIso(data.updatedAt)) &&
+        (!('username' in data) || (data.username is string && data.username.size() <= 80)) &&
+        (!('email' in data) || (data.email is string && data.email.size() <= 150)) &&
+        (!('password' in data) || (data.password is string && data.password.size() <= 128)) &&
+        (!('phone' in data) || (data.phone is string && data.phone.size() <= 40)) &&
+        (!('building' in data) || (data.building is string && data.building.size() <= 50)) &&
+        (!('floor' in data) || (data.floor is string && data.floor.size() <= 20)) &&
+        (!('roomId' in data) || (data.roomId is string && data.roomId.size() <= 50));
+    }
+
+    function isValidProperty(data, propertyId) {
+      return data.keys().hasAll(['id', 'code', 'name', 'residentSelfWithdrawEnabled', 'isActive', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'code', 'name', 'residentSelfWithdrawEnabled', 'isActive', 'createdAt', 'updatedAt']) &&
+        data.id is string && data.id == propertyId &&
+        data.code is string && data.code.size() >= 1 && data.code.size() <= 30 &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 150 &&
+        data.residentSelfWithdrawEnabled is bool &&
+        data.isActive is bool &&
+        isValidTimestampOrIso(data.createdAt) &&
+        isValidTimestampOrIso(data.updatedAt);
+    }
+
+    function isValidRepairCategory(data, categoryId) {
+      return data.keys().hasAll(['id', 'name']) &&
+        data.keys().hasOnly(['id', 'name', 'isDefault', 'sortOrder', 'createdAt', 'updatedAt']) &&
+        data.id is string && data.id == categoryId &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 120 &&
+        (!('isDefault' in data) || data.isDefault is bool) &&
+        (!('sortOrder' in data) || (data.sortOrder is number && data.sortOrder >= 0 && data.sortOrder <= 10000)) &&
+        (!('createdAt' in data) || isValidTimestampOrIso(data.createdAt)) &&
+        (!('updatedAt' in data) || isValidTimestampOrIso(data.updatedAt));
+    }
+
+    function isValidExternalContractor(contractor) {
+      return contractor is map &&
+        contractor.keys().hasAll(['contractorName', 'detail', 'reason', 'sentDate', 'cost', 'updatedAt']) &&
+        contractor.keys().hasOnly(['contractorName', 'detail', 'reason', 'sentDate', 'cost', 'outcome', 'contactPhone', 'updatedAt']) &&
+        contractor.contractorName is string && contractor.contractorName.size() >= 1 && contractor.contractorName.size() <= 150 &&
+        contractor.detail is string && contractor.detail.size() >= 1 && contractor.detail.size() <= 1000 &&
+        contractor.reason is string && contractor.reason.size() <= 500 &&
+        contractor.sentDate is string && contractor.sentDate.size() <= 30 &&
+        contractor.cost is number && contractor.cost >= 0 &&
+        contractor.updatedAt is string && contractor.updatedAt.size() <= 40 &&
+        (!('outcome' in contractor) || (contractor.outcome is string && contractor.outcome.size() <= 1000)) &&
+        (!('contactPhone' in contractor) || (contractor.contactPhone is string && contractor.contactPhone.size() <= 40));
+    }
+
+    function isValidWorkOrder(data, ticketId) {
+      return data.keys().hasAll([
+          'id', 'docId', 'propertyId', 'building', 'floor', 'room',
+          'requesterUid', 'requesterName', 'requesterPhone',
+          'title', 'category', 'description', 'images', 'status',
+          'materialsUsed', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'docId', 'propertyId', 'building', 'floor', 'room',
+          'requesterUid', 'requesterName', 'requesterPhone',
+          'title', 'category', 'description', 'images', 'status',
+          'technicianUid', 'technicianName', 'inspectionNotes', 'actionTaken',
+          'materialsUsed', 'externalContractor',
+          'closedAt', 'closedByUid', 'closedByName',
+          'createdAt', 'updatedAt', 'expiresAt'
+        ]) &&
+        data.id is string && data.id == ticketId &&
+        data.docId is string && data.docId == ticketId &&
+        isValidId(data.propertyId) &&
+        data.building is string && data.building.size() <= 80 &&
+        data.floor is string && data.floor.size() <= 30 &&
+        data.room is string && data.room.size() >= 1 && data.room.size() <= 100 &&
+        isValidId(data.requesterUid) &&
+        data.requesterName is string && data.requesterName.size() >= 1 && data.requesterName.size() <= 120 &&
+        data.requesterPhone is string && data.requesterPhone.size() <= 40 &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 1500 &&
+        data.category is string && data.category.size() >= 1 && data.category.size() <= 120 &&
+        data.description is string && data.description.size() >= 1 && data.description.size() <= 3000 &&
+        data.images is list && data.images.size() <= 2 &&
+        (data.images.size() == 0 || (data.images[0] is string && data.images[0].size() <= 300000)) &&
+        (data.images.size() < 2 || (data.images[1] is string && data.images[1].size() <= 300000)) &&
+        data.status in ['pending', 'accepted', 'in_progress', 'waiting_parts', 'external_contractor', 'completed', 'cancelled'] &&
+        data.materialsUsed is list && data.materialsUsed.size() <= 100 &&
+        isValidTimestampOrIso(data.createdAt) &&
+        isValidTimestampOrIso(data.updatedAt) &&
+        (!('expiresAt' in data) || isValidTimestampOrIso(data.expiresAt)) &&
+        (!('technicianUid' in data) || isValidId(data.technicianUid)) &&
+        (!('technicianName' in data) || (data.technicianName is string && data.technicianName.size() <= 120)) &&
+        (!('inspectionNotes' in data) || (data.inspectionNotes is string && data.inspectionNotes.size() <= 2000)) &&
+        (!('actionTaken' in data) || (data.actionTaken is string && data.actionTaken.size() <= 2000)) &&
+        (!('externalContractor' in data) || isValidExternalContractor(data.externalContractor)) &&
+        (!('closedAt' in data) || isValidTimestampOrIso(data.closedAt)) &&
+        (!('closedByUid' in data) || isValidId(data.closedByUid)) &&
+        (!('closedByName' in data) || (data.closedByName is string && data.closedByName.size() <= 120));
+    }
+
+    function isValidWorkOrderEvent(data, ticketId) {
+      return data.keys().hasAll(['ticketId', 'status', 'note', 'performedByUid', 'performedByName', 'timestamp']) &&
+        data.keys().hasOnly(['ticketId', 'status', 'note', 'performedByUid', 'performedByName', 'timestamp']) &&
+        data.ticketId is string && data.ticketId == ticketId &&
+        data.status in ['pending', 'accepted', 'in_progress', 'waiting_parts', 'external_contractor', 'completed', 'cancelled'] &&
+        data.note is string && data.note.size() >= 1 && data.note.size() <= 1000 &&
+        isValidId(data.performedByUid) &&
+        data.performedByName is string && data.performedByName.size() >= 1 && data.performedByName.size() <= 120 &&
+        data.timestamp == request.time;
+    }
+
+    function isValidInventoryItem(data, itemId) {
+      return data.keys().hasAll(['id', 'propertyId', 'itemCode', 'name', 'category', 'unit', 'quantity', 'minQuantity', 'location', 'isActive', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'propertyId', 'itemCode', 'name', 'category', 'unit', 'quantity', 'minQuantity', 'location', 'isActive', 'imageUrl', 'imageId', 'createdAt', 'updatedAt']) &&
+        data.id is string && data.id == itemId &&
+        isValidId(data.propertyId) &&
+        data.itemCode is string && data.itemCode.size() >= 1 && data.itemCode.size() <= 60 &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 150 &&
+        data.category is string && data.category.size() >= 1 && data.category.size() <= 100 &&
+        data.unit is string && data.unit.size() >= 1 && data.unit.size() <= 40 &&
+        data.quantity is number && data.quantity >= 0 && data.quantity <= 1000000 &&
+        data.minQuantity is number && data.minQuantity >= 0 && data.minQuantity <= 1000000 &&
+        data.location is string && data.location.size() <= 120 &&
+        data.isActive is bool &&
+        isValidTimestampOrIso(data.createdAt) &&
+        isValidTimestampOrIso(data.updatedAt) &&
+        (!('imageUrl' in data) || (data.imageUrl is string && data.imageUrl.size() <= 300000)) &&
+        (!('imageId' in data) || isValidId(data.imageId));
+    }
+
+    function isValidGalleryImage(data, imageId) {
+      return data.keys().hasAll(['id', 'imageUrl', 'fileName', 'sizeKb', 'uploadedByUid', 'uploadedByName', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'imageUrl', 'fileName', 'sizeKb', 'uploadedByUid', 'uploadedByName', 'createdAt', 'updatedAt']) &&
+        data.id is string && data.id == imageId &&
+        data.imageUrl is string && data.imageUrl.size() >= 1 && data.imageUrl.size() <= 300000 &&
+        data.fileName is string && data.fileName.size() >= 1 && data.fileName.size() <= 150 &&
+        data.sizeKb is number && data.sizeKb >= 0 && data.sizeKb <= 500 &&
+        isValidId(data.uploadedByUid) &&
+        data.uploadedByName is string && data.uploadedByName.size() >= 1 && data.uploadedByName.size() <= 120 &&
+        isValidTimestampOrIso(data.createdAt) &&
+        isValidTimestampOrIso(data.updatedAt);
+    }
+
+    function isValidInventoryTransaction(data, txId) {
+      return data.keys().hasAll([
+          'id', 'propertyId', 'itemId', 'itemCode', 'itemName', 'type',
+          'quantity', 'previousQuantity', 'newQuantity', 'ticketId', 'reason',
+          'performedByUid', 'performedByName', 'createdAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'propertyId', 'itemId', 'itemCode', 'itemName', 'type',
+          'quantity', 'previousQuantity', 'newQuantity', 'ticketId', 'reason',
+          'requesterUid', 'requesterName', 'requesterRoom',
+          'performedByUid', 'performedByName', 'createdAt'
+        ]) &&
+        data.id is string && data.id == txId &&
+        isValidId(data.propertyId) &&
+        isValidId(data.itemId) &&
+        data.itemCode is string && data.itemCode.size() >= 1 && data.itemCode.size() <= 60 &&
+        data.itemName is string && data.itemName.size() >= 1 && data.itemName.size() <= 150 &&
+        data.type in ['receive', 'withdraw_work_order', 'withdraw_general', 'withdraw_resident', 'return', 'adjustment'] &&
+        data.quantity is number && data.quantity >= 0 && data.quantity <= 1000000 &&
+        data.previousQuantity is number && data.previousQuantity >= 0 &&
+        data.newQuantity is number && data.newQuantity >= 0 &&
+        (data.ticketId == null || isValidId(data.ticketId)) &&
+        data.reason is string && data.reason.size() <= 500 &&
+        (!('requesterUid' in data) || data.requesterUid == null || isValidId(data.requesterUid)) &&
+        (!('requesterName' in data) || data.requesterName == null || (data.requesterName is string && data.requesterName.size() <= 120)) &&
+        (!('requesterRoom' in data) || data.requesterRoom == null || (data.requesterRoom is string && data.requesterRoom.size() <= 100)) &&
+        isValidId(data.performedByUid) &&
+        data.performedByName is string && data.performedByName.size() >= 1 && data.performedByName.size() <= 120 &&
+        data.createdAt == request.time;
+    }
+
+    function isValidAuditLog(data) {
+      return data.keys().hasAll(['propertyId', 'action', 'targetType', 'targetId', 'details', 'performedByUid', 'performedByName', 'timestamp']) &&
+        data.keys().hasOnly(['propertyId', 'action', 'targetType', 'targetId', 'details', 'performedByUid', 'performedByName', 'timestamp']) &&
+        isValidId(data.propertyId) &&
+        data.action is string && data.action.size() >= 1 && data.action.size() <= 100 &&
+        data.targetType is string && data.targetType.size() >= 1 && data.targetType.size() <= 80 &&
+        data.targetId is string && data.targetId.size() >= 1 && data.targetId.size() <= 128 &&
+        data.details is string && data.details.size() <= 1000 &&
+        isValidId(data.performedByUid) &&
+        data.performedByName is string && data.performedByName.size() >= 1 && data.performedByName.size() <= 120 &&
+        data.timestamp == request.time;
+    }
+
+    function isValidSystemConfig(data, docId) {
+      return (
+        docId == 'inventoryCategories' &&
+        data.keys().hasAll(['categories', 'updatedAt']) &&
+        data.keys().hasOnly(['categories', 'updatedAt']) &&
+        data.categories is list &&
+        data.categories.size() <= 100 &&
+        (data.categories.size() == 0 || (data.categories[0] is string && data.categories[0].size() <= 100)) &&
+        data.updatedAt == request.time
+      ) || (
+        docId == 'status' &&
+        data.keys().hasOnly([
+          'systemName', 'systemVersion', 'initializedAt', 'lastSyncedAt',
+          'hasMockData', 'adminUsername', 'status', 'databaseBound', 'updatedAt'
+        ]) &&
+        data.updatedAt == request.time
+      );
+    }
+
+    // =========================================================================
+    // Collection Rules (System-Account Mode with Strict Schema & State Guards)
+    // =========================================================================
+
+    // Users collection
     match /users/{userId} {
-      allow read, write: if true;
+      allow get: if isValidId(userId);
+      allow list: if true;
+
+      allow create: if isValidId(userId) &&
+        isValidUserProfile(incoming(), userId) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isValidId(userId) &&
+        isValidUserProfile(incoming(), userId) &&
+        incoming().uid == existing().uid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time;
+
+      allow delete: if isValidId(userId) && userId != 'user-admin-primary';
     }
 
     // Properties collection
     match /properties/{propertyId} {
-      allow read, write: if true;
+      allow get: if isValidId(propertyId);
+      allow list: if true;
+
+      allow create: if isValidId(propertyId) &&
+        isValidProperty(incoming(), propertyId) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isValidId(propertyId) &&
+        isValidProperty(incoming(), propertyId) &&
+        incoming().id == existing().id &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time;
+
+      allow delete: if isValidId(propertyId);
     }
 
     // Repair Categories collection
     match /repairCategories/{categoryId} {
-      allow read, write: if true;
+      allow get: if isValidId(categoryId);
+      allow list: if true;
+
+      allow create: if isValidId(categoryId) &&
+        isValidRepairCategory(incoming(), categoryId);
+
+      allow update: if isValidId(categoryId) &&
+        isValidRepairCategory(incoming(), categoryId) &&
+        incoming().id == existing().id;
+
+      allow delete: if isValidId(categoryId);
     }
 
-    // Work Orders collection and subcollections
-    match /workOrders/{ticketId} {
-      allow read, write: if true;
+    // System Configuration
+    match /systemConfig/{docId} {
+      allow get: if isValidId(docId);
+      allow list: if true;
 
-      // Subcollection: events (Work order history timeline)
+      allow create, update: if isValidId(docId) &&
+        isValidSystemConfig(incoming(), docId);
+
+      allow delete: if isValidId(docId);
+    }
+
+    // Work Orders & Immutable Event Subcollection
+    match /workOrders/{ticketId} {
+      allow get: if isValidId(ticketId);
+      allow list: if true;
+
+      allow create: if isValidId(ticketId) &&
+        isValidWorkOrder(incoming(), ticketId) &&
+        exists(/databases/$(database)/documents/properties/$(incoming().propertyId)) &&
+        incoming().status == 'pending' &&
+        incoming().materialsUsed.size() == 0 &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isValidId(ticketId) &&
+        isValidWorkOrder(incoming(), ticketId) &&
+        incoming().id == existing().id &&
+        incoming().docId == existing().docId &&
+        incoming().propertyId == existing().propertyId &&
+        incoming().requesterUid == existing().requesterUid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time && (
+          // Action 1: Accept ticket (or assign/reassign technician)
+          (
+            incoming().status == 'accepted' &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'technicianUid', 'technicianName', 'updatedAt', 'closedAt', 'closedByUid', 'closedByName'])
+          ) ||
+          // Action 2: Start repair / update inspection & action notes / revert or change status
+          (
+            incoming().status in ['pending', 'accepted', 'in_progress', 'waiting_parts', 'external_contractor'] &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'inspectionNotes', 'actionTaken', 'technicianUid', 'technicianName', 'updatedAt', 'closedAt', 'closedByUid', 'closedByName'])
+          ) ||
+          // Action 3: Send to external contractor
+          (
+            incoming().status == 'external_contractor' &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'externalContractor', 'updatedAt', 'closedAt', 'closedByUid', 'closedByName'])
+          ) ||
+          // Action 4: Withdraw materials for ticket (only while ticket is active)
+          (
+            existing().status != 'completed' &&
+            existing().status != 'cancelled' &&
+            incoming().status == existing().status &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['materialsUsed', 'updatedAt'])
+          ) ||
+          // Action 5: Close ticket (or update notes on completed ticket)
+          (
+            incoming().status == 'completed' &&
+            incoming().closedAt == request.time &&
+            isValidId(incoming().closedByUid) &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'inspectionNotes', 'actionTaken', 'closedAt', 'closedByUid', 'closedByName', 'updatedAt'])
+          ) ||
+          // Action 6: Cancel ticket
+          (
+            incoming().status == 'cancelled' &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt', 'closedAt', 'closedByUid', 'closedByName'])
+          )
+        );
+
+      allow delete: if isValidId(ticketId);
+
       match /events/{eventId} {
-        allow read, write: if true;
+        allow get, list: if isValidId(ticketId);
+
+        allow create: if isValidId(ticketId) &&
+          isValidId(eventId) &&
+          isValidWorkOrderEvent(incoming(), ticketId) &&
+          exists(/databases/$(database)/documents/workOrders/$(ticketId));
+
+        allow update: if false;
+        allow delete: if isValidId(ticketId) && isValidId(eventId);
       }
     }
 
-    // Inventory items
+    // Inventory Items
     match /inventoryItems/{itemId} {
-      allow read, write: if true;
+      allow get: if isValidId(itemId);
+      allow list: if true;
+
+      allow create: if isValidId(itemId) &&
+        isValidInventoryItem(incoming(), itemId) &&
+        (incoming().propertyId == 'central' || exists(/databases/$(database)/documents/properties/$(incoming().propertyId))) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isValidId(itemId) &&
+        isValidInventoryItem(incoming(), itemId) &&
+        incoming().id == existing().id &&
+        incoming().propertyId == existing().propertyId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time && (
+          incoming().diff(existing()).affectedKeys().hasOnly(['itemCode', 'name', 'category', 'unit', 'minQuantity', 'location', 'isActive', 'imageUrl', 'imageId', 'updatedAt']) ||
+          (
+            incoming().diff(existing()).affectedKeys().hasOnly(['quantity', 'updatedAt']) &&
+            incoming().quantity >= 0
+          )
+        );
+
+      allow delete: if isValidId(itemId);
     }
 
-    // Inventory transactions (Audit Trail)
+    // Gallery Images (Firestore File Store)
+    match /galleryImages/{imageId} {
+      allow get: if isValidId(imageId);
+      allow list: if true;
+
+      allow create: if isValidId(imageId) &&
+        isValidGalleryImage(incoming(), imageId) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isValidId(imageId) &&
+        isValidGalleryImage(incoming(), imageId) &&
+        incoming().id == existing().id &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['fileName', 'imageUrl', 'sizeKb', 'updatedAt']);
+
+      allow delete: if isValidId(imageId);
+    }
+
+    // Inventory Transactions (Append-only Audit Trail)
     match /inventoryTransactions/{txId} {
-      allow read, write: if true;
+      allow get: if isValidId(txId);
+      allow list: if true;
+
+      allow create: if isValidId(txId) &&
+        isValidInventoryTransaction(incoming(), txId) &&
+        exists(/databases/$(database)/documents/inventoryItems/$(incoming().itemId));
+
+      allow update: if false;
+      allow delete: if isValidId(txId);
     }
 
-    // Audit logs
+    // Audit Logs (Append-only)
     match /auditLogs/{logId} {
-      allow read, write: if true;
-    }
+      allow get: if isValidId(logId);
+      allow list: if true;
 
-    // Default match
-    match /{document=**} {
-      allow read, write: if true;
+      allow create: if isValidId(logId) &&
+        isValidAuditLog(incoming());
+
+      allow update, delete: if false;
     }
   }
 }

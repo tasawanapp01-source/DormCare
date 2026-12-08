@@ -16,19 +16,23 @@ import {
   Edit2,
   Trash2,
   X,
-  Lock,
   Building2,
   Phone,
-  KeyRound,
+  Lock,
+  Eye,
+  EyeOff,
+  AlertTriangle,
 } from 'lucide-react';
 import { useAuth } from '../lib/authContext';
 import { useToast } from '../components/Toast';
 import { ConfirmModal } from '../components/ConfirmModal';
 import {
-  fetchUsersList,
   subscribeUsersList,
   saveUserProfile,
+  updateUserProfile,
   deleteUserProfile,
+  sortUsersByRoleAndProperty,
+  PRIMARY_ADMIN_UID,
 } from '../lib/firestoreService';
 import { UserProfile, UserRole } from '../types';
 import { validateUserCreation } from '../lib/validation';
@@ -42,16 +46,11 @@ export const UsersPage: React.FC = () => {
   const [searchQuery, setSearchQuery] = useState('');
   const [roleFilter, setRoleFilter] = useState<string>('all');
 
-  // New User Modal State - Fields exactly per user specification:
-  // 1. ชื่อ - นามสกุล *
-  // 2. รหัสผ่านเริ่มต้น *
-  // 3. เบอร์โทรศัพท์ติดต่อ
-  // 4. ระดับสิทธิ์ (บทบาท) *
-  // 5. หอพักที่อนุญาตให้เข้าถึง *
-  // 6. สถานะการใช้งาน
+  // New User Modal State
   const [isAddUserModalOpen, setIsAddUserModalOpen] = useState(false);
   const [newDisplayName, setNewDisplayName] = useState('');
   const [newPassword, setNewPassword] = useState('');
+  const [showNewPassword, setShowNewPassword] = useState(false);
   const [newPhone, setNewPhone] = useState('');
   const [newRole, setNewRole] = useState<UserRole>('resident');
   const [selectedPropertyIds, setSelectedPropertyIds] = useState<string[]>([activePropertyId || '']);
@@ -61,8 +60,9 @@ export const UsersPage: React.FC = () => {
   const [isEditUserModalOpen, setIsEditUserModalOpen] = useState(false);
   const [editingUser, setEditingUser] = useState<UserProfile | null>(null);
   const [editDisplayName, setEditDisplayName] = useState('');
-  const [editRole, setEditRole] = useState<UserRole>('resident');
   const [editPassword, setEditPassword] = useState('');
+  const [showEditPassword, setShowEditPassword] = useState(false);
+  const [editRole, setEditRole] = useState<UserRole>('resident');
   const [editPhone, setEditPhone] = useState('');
   const [editSelectedPropertyIds, setEditSelectedPropertyIds] = useState<string[]>([]);
   const [editIsActive, setEditIsActive] = useState(true);
@@ -73,22 +73,16 @@ export const UsersPage: React.FC = () => {
   const [isDeleteModalOpen, setIsDeleteModalOpen] = useState(false);
   const [isDeleting, setIsDeleting] = useState(false);
 
-  const loadUsers = async () => {
-    try {
-      const list = await fetchUsersList();
-      setUsers(list);
-    } catch (err) {
-      console.error('Failed to load users from Firestore:', err);
-    }
-  };
-
   useEffect(() => {
     setLoading(true);
-    const unsubscribe = subscribeUsersList((list) => {
+    const unsubUsers = subscribeUsersList((list) => {
       setUsers(list);
       setLoading(false);
     });
-    return () => unsubscribe();
+
+    return () => {
+      unsubUsers();
+    };
   }, []);
 
   const filteredUsers = users.filter((u) => {
@@ -108,6 +102,8 @@ export const UsersPage: React.FC = () => {
     return true;
   });
 
+  const sortedUsers = sortUsersByRoleAndProperty(filteredUsers, properties);
+
   const togglePropertySelection = (propId: string) => {
     if (selectedPropertyIds.includes(propId)) {
       setSelectedPropertyIds(selectedPropertyIds.filter((id) => id !== propId));
@@ -124,9 +120,6 @@ export const UsersPage: React.FC = () => {
     }
   };
 
-  // -----------------------------------------------------------
-  // CREATE USER (บันทึกข้อมูลตามข้อกำหนดลงฐานข้อมูล Firestore โดยตรง)
-  // -----------------------------------------------------------
   const handleCreateUser = async (e: React.FormEvent) => {
     e.preventDefault();
 
@@ -136,11 +129,12 @@ export const UsersPage: React.FC = () => {
 
     const allPropertyIds = properties.map((p) => p.id);
     const effectivePropertyIds =
-      (newRole === 'staff' || newRole === 'admin')
-        ? (allPropertyIds.length > 0 ? allPropertyIds : selectedPropertyIds)
-        : selectedPropertyIds;
+      newRole === 'staff' || newRole === 'admin'
+        ? allPropertyIds.length > 0
+          ? allPropertyIds
+          : selectedPropertyIds
+        : selectedPropertyIds.filter(Boolean);
 
-    // 1. Validation checks
     const val = validateUserCreation({
       displayName: cleanDisplayName,
       password: cleanPassword,
@@ -154,15 +148,14 @@ export const UsersPage: React.FC = () => {
       return;
     }
 
-    // Check duplicate full name in database
-    const duplicateUser = users.find(
+    const duplicateName = users.find(
       (u) => u.displayName?.trim().toLowerCase() === cleanDisplayName.toLowerCase()
     );
-    if (duplicateUser) {
+    if (duplicateName) {
       showToast(
         'error',
-        'ชื่อ - นามสกุลนี้มีอยู่ในระบบแล้ว',
-        `ชื่อ "${cleanDisplayName}" มีอยู่ในฐานข้อมูลแล้ว กรุณาตรวจสอบ`
+        'ชื่อผู้ใช้งานนี้มีอยู่ในระบบแล้ว',
+        `บัญชี "${cleanDisplayName}" มีอยู่แล้ว กรุณาใช้ชื่ออื่นหรือแก้ไขจากรายการเดิม`
       );
       return;
     }
@@ -170,36 +163,26 @@ export const UsersPage: React.FC = () => {
     setIsCreating(true);
 
     try {
-      const createdUid = `user-${Date.now()}`;
-      // Internal username for compatibility derived from uid or name
-      const generatedUsername = `user_${Date.now().toString().slice(-6)}`;
-
-      const newProfile: UserProfile = {
-        uid: createdUid,
+      const uid = `user-${Date.now()}`;
+      await saveUserProfile({
+        uid,
         displayName: cleanDisplayName,
         password: cleanPassword,
         phone: cleanPhone || '',
         role: newRole,
         propertyIds: effectivePropertyIds,
         isActive: true,
-        username: generatedUsername,
         createdAt: new Date().toISOString(),
-      };
+      });
 
-      // Save directly to Firestore database
-      await saveUserProfile(newProfile);
-
-      // Instant optimistic UI update
-      setUsers((prev) => [newProfile, ...prev.filter((u) => u.uid !== newProfile.uid)]);
       showToast(
         'success',
-        'เพิ่มผู้ใช้ลงฐานข้อมูลสำเร็จ',
-        `บันทึก "${newProfile.displayName}" เรียบร้อยแล้ว`
+        'เพิ่มผู้ใช้งานสำเร็จ',
+        `สร้างบัญชี "${cleanDisplayName}" เรียบร้อยแล้ว`
       );
 
       setIsAddUserModalOpen(false);
       resetUserForm();
-      await loadUsers();
     } catch (err: unknown) {
       console.error(err);
       showToast('error', 'สร้างบัญชีไม่สำเร็จ', err instanceof Error ? err.message : 'เกิดข้อผิดพลาดในการบันทึก');
@@ -211,19 +194,18 @@ export const UsersPage: React.FC = () => {
   const resetUserForm = () => {
     setNewDisplayName('');
     setNewPassword('');
+    setShowNewPassword(false);
     setNewPhone('');
     setNewRole('resident');
-    setSelectedPropertyIds([activePropertyId || '']);
+    setSelectedPropertyIds(activePropertyId ? [activePropertyId] : []);
   };
 
-  // -----------------------------------------------------------
-  // EDIT USER (แก้ไขข้อมูลผู้ใช้งานลงฐานข้อมูล Firestore โดยตรง)
-  // -----------------------------------------------------------
   const handleOpenEdit = (target: UserProfile) => {
     setEditingUser(target);
     setEditDisplayName(target.displayName || '');
+    setEditPassword('');
+    setShowEditPassword(false);
     setEditRole(target.role);
-    setEditPassword(''); // Blank indicates keep current password
     if (target.role === 'staff' || target.role === 'admin') {
       setEditSelectedPropertyIds(properties.map((p) => p.id));
     } else {
@@ -244,56 +226,40 @@ export const UsersPage: React.FC = () => {
       return;
     }
 
-    const allPropertyIds = properties.map((p) => p.id);
-    const effectivePropertyIds =
-      (editRole === 'staff' || editRole === 'admin')
-        ? (allPropertyIds.length > 0 ? allPropertyIds : editSelectedPropertyIds)
-        : editSelectedPropertyIds;
-
-    if (effectivePropertyIds.length === 0) {
-      showToast('error', 'กรุณาเลือกหอพักอย่างน้อย 1 แห่งที่อนุญาตให้เข้าถึง');
+    const cleanPassword = editPassword.trim();
+    if (cleanPassword && cleanPassword.length < 4) {
+      showToast('error', 'รหัสผ่านสั้นเกินไป', 'กรุณากำหนดรหัสผ่านใหม่อย่างน้อย 4 ตัวอักษร');
       return;
     }
 
-    // Check duplicate full name excluding self
-    const duplicate = users.find(
-      (u) =>
-        u.uid !== editingUser.uid &&
-        u.displayName?.trim().toLowerCase() === cleanDisplayName.toLowerCase()
-    );
-    if (duplicate) {
-      showToast(
-        'error',
-        'ชื่อ - นามสกุลนี้มีอยู่ในระบบแล้ว',
-        `ชื่อ "${cleanDisplayName}" ถูกใช้งานโดยบัญชีอื่นแล้ว`
-      );
+    const allPropertyIds = properties.map((p) => p.id);
+    const effectivePropertyIds =
+      editRole === 'staff' || editRole === 'admin'
+        ? allPropertyIds.length > 0
+          ? allPropertyIds
+          : editSelectedPropertyIds
+        : editSelectedPropertyIds.filter(Boolean);
+
+    if (editRole === 'resident' && effectivePropertyIds.length === 0) {
+      showToast('error', 'กรุณาเลือกหอพักอย่างน้อย 1 แห่งที่อนุญาตให้เข้าถึง');
       return;
     }
 
     setIsEditing(true);
 
     try {
-      const updatedUser: UserProfile = {
-        ...editingUser,
+      await updateUserProfile(editingUser.uid, {
         displayName: cleanDisplayName,
         role: editRole,
         propertyIds: effectivePropertyIds,
         phone: editPhone.trim() || '',
         isActive: editIsActive,
-        updatedAt: new Date().toISOString(),
-      };
+        ...(cleanPassword ? { password: cleanPassword } : {}),
+      });
 
-      if (editPassword.trim()) {
-        updatedUser.password = editPassword.trim();
-      }
-
-      await saveUserProfile(updatedUser);
-
-      setUsers((prev) => prev.map((u) => (u.uid === updatedUser.uid ? updatedUser : u)));
-      showToast('success', 'แก้ไขข้อมูลสำเร็จ', `อัปเดตข้อมูล ${updatedUser.displayName} ในฐานข้อมูลแล้ว`);
+      showToast('success', 'แก้ไขข้อมูลสำเร็จ', `อัปเดตข้อมูล ${cleanDisplayName} ในฐานข้อมูลแล้ว`);
       setIsEditUserModalOpen(false);
       setEditingUser(null);
-      await loadUsers();
     } catch (err: unknown) {
       console.error('Save edit user error:', err);
       showToast('error', 'แก้ไขข้อมูลไม่สำเร็จ', err instanceof Error ? err.message : 'Error');
@@ -302,12 +268,13 @@ export const UsersPage: React.FC = () => {
     }
   };
 
-  // -----------------------------------------------------------
-  // DELETE USER (ลบข้อมูลผู้ใช้งานออกจาก Firestore โดยตรง)
-  // -----------------------------------------------------------
   const handleOpenDelete = (target: UserProfile) => {
     if (target.uid === userProfile?.uid) {
       showToast('error', 'ไม่สามารถลบบัญชีตนเองได้', 'คุณกำลังเข้าสู่ระบบด้วยบัญชีนี้อยู่');
+      return;
+    }
+    if (target.uid === PRIMARY_ADMIN_UID) {
+      showToast('error', 'ไม่สามารถลบบัญชีหลักได้', 'บัญชีผู้ดูแลระบบหลักถูกป้องกันไม่ให้ถูกลบ');
       return;
     }
     setUserToDelete(target);
@@ -320,11 +287,9 @@ export const UsersPage: React.FC = () => {
     setIsDeleting(true);
     try {
       await deleteUserProfile(userToDelete.uid);
-      setUsers((prev) => prev.filter((u) => u.uid !== userToDelete.uid));
-      showToast('success', 'ลบผู้ใช้งานสำเร็จ', `ลบข้อมูลผู้ใช้ "${userToDelete.displayName}" ออกจากฐานข้อมูลเรียบร้อยแล้ว`);
+      showToast('success', 'ลบผู้ใช้งานสำเร็จ', `ลบข้อมูลผู้ใช้ "${userToDelete.displayName}" เรียบร้อยแล้ว`);
       setIsDeleteModalOpen(false);
       setUserToDelete(null);
-      await loadUsers();
     } catch (err: unknown) {
       console.error('Delete user error:', err);
       showToast('error', 'ลบผู้ใช้งานไม่สำเร็จ', err instanceof Error ? err.message : 'Error');
@@ -366,7 +331,7 @@ export const UsersPage: React.FC = () => {
             จัดการบัญชีผู้ใช้งาน (User Management)
           </h2>
           <p className="text-xs sm:text-sm text-slate-500 mt-1">
-            ข้อมูลผู้ใช้งานจัดเก็บตามชื่อ-นามสกุลจริงและผูกกับ Firebase Cloud Firestore โดยตรง
+            สร้าง แก้ไข ตั้งรหัสผ่าน และกำหนดสิทธิ์ผู้ใช้งานของระบบผ่านฐานข้อมูลระบบโดยตรง
           </p>
         </div>
 
@@ -390,7 +355,7 @@ export const UsersPage: React.FC = () => {
             type="text"
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
-            placeholder="ค้นหาชื่อ - นามสกุลจริง หรือเบอร์โทรศัพท์..."
+            placeholder="ค้นหาชื่อ - นามสกุล, ชื่อผู้ใช้ หรือเบอร์โทรศัพท์..."
             className="w-full pl-10 pr-4 py-2.5 text-xs sm:text-sm rounded-xl border border-slate-300 focus:outline-none focus:ring-2 focus:ring-indigo-500 bg-slate-50/50"
           />
         </div>
@@ -407,14 +372,32 @@ export const UsersPage: React.FC = () => {
         </select>
       </div>
 
+      {/* Sorting indicator & summary */}
+      <div className="flex items-center justify-between text-xs px-1 text-slate-500">
+        <div className="flex items-center gap-1.5 font-medium flex-wrap">
+          <span className="w-2 h-2 rounded-full bg-indigo-500 inline-block" />
+          <span>เรียงลำดับ:</span>
+          <span className="font-semibold text-slate-700">
+            ระดับสิทธิ์ (น้อย → มาก: ผู้ใช้งาน → เจ้าหน้าที่/ช่าง → ผู้ดูแลระบบ)
+          </span>
+          <span>•</span>
+          <span className="font-semibold text-slate-700">
+            หอพักที่อนุญาตให้เข้าถึง (น้อย → มาก)
+          </span>
+        </div>
+        <div className="text-[11px] text-slate-400 shrink-0">
+          แสดงผล {sortedUsers.length} รายการ
+        </div>
+      </div>
+
       {/* Users Table */}
       <div className="bg-white rounded-3xl border border-slate-200/80 shadow-xs overflow-hidden">
         {loading ? (
           <div className="p-12 text-center text-slate-400">
             <span className="w-6 h-6 border-2 border-indigo-600 border-t-transparent rounded-full animate-spin inline-block mb-2" />
-            <p className="text-xs font-medium">กำลังโหลดข้อมูลผู้ใช้จาก Cloud Firestore...</p>
+            <p className="text-xs font-medium">กำลังโหลดข้อมูลผู้ใช้จากฐานข้อมูลระบบ...</p>
           </div>
-        ) : filteredUsers.length === 0 ? (
+        ) : sortedUsers.length === 0 ? (
           <div className="p-12 text-center text-slate-400">
             <Users className="w-12 h-12 mx-auto mb-2 opacity-40 text-slate-300" />
             <p className="text-sm font-medium">ไม่พบผู้ใช้งานในฐานข้อมูล</p>
@@ -433,25 +416,36 @@ export const UsersPage: React.FC = () => {
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 text-slate-800 font-medium">
-                {filteredUsers.map((u) => {
+                {sortedUsers.map((u) => {
                   const assignedPropCodes = properties
                     .filter((p) => u.propertyIds?.includes(p.id))
                     .map((p) => `[${p.code}] ${p.name}`);
 
                   const isSelf = u.uid === userProfile?.uid;
+                  const isPrimaryAdmin = u.uid === PRIMARY_ADMIN_UID;
                   const badge = getRoleBadge(u.role);
 
                   return (
                     <tr key={u.uid} className="hover:bg-slate-50/70 transition-colors">
                       <td className="p-4">
-                        <div className="font-bold text-slate-900 flex items-center gap-1.5 text-sm">
+                        <div className="font-bold text-slate-900 flex items-center gap-1.5 text-sm flex-wrap">
                           {u.displayName}
                           {isSelf && (
                             <span className="text-[10px] bg-indigo-100 text-indigo-700 px-2 py-0.5 rounded-full font-bold">
                               บัญชีของคุณ
                             </span>
                           )}
+                          {!u.password && (
+                            <span className="inline-flex items-center gap-1 text-[10px] bg-amber-50 text-amber-700 border border-amber-200 px-2 py-0.5 rounded-full font-semibold">
+                              <AlertTriangle className="w-2.5 h-2.5" /> ยังไม่ตั้งรหัสผ่าน
+                            </span>
+                          )}
                         </div>
+                        {u.username && (
+                          <div className="text-[11px] text-slate-500 font-mono mt-0.5">
+                            @{u.username}
+                          </div>
+                        )}
                       </td>
 
                       <td className="p-4">
@@ -509,12 +503,12 @@ export const UsersPage: React.FC = () => {
                         <div className="flex items-center justify-end gap-1.5">
                           <button
                             onClick={() => handleOpenEdit(u)}
-                            title="แก้ไขข้อมูล"
+                            title="แก้ไขข้อมูล / ตั้งรหัสผ่าน"
                             className="p-1.5 rounded-lg text-slate-500 hover:text-indigo-600 hover:bg-indigo-50 cursor-pointer"
                           >
                             <Edit2 className="w-4 h-4" />
                           </button>
-                          {!isSelf && (
+                          {!isSelf && !isPrimaryAdmin && (
                             <button
                               onClick={() => handleOpenDelete(u)}
                               title="ลบผู้ใช้งาน"
@@ -534,22 +528,14 @@ export const UsersPage: React.FC = () => {
         )}
       </div>
 
-      {/* ----------------------------------------------------------- */}
-      {/* ADD USER MODAL - Form strictly follows user specifications: */}
-      {/* 1. ชื่อ - นามสกุล *                                      */}
-      {/* 2. รหัสผ่านเริ่มต้น *                                     */}
-      {/* 3. เบอร์โทรศัพท์ติดต่อ                                      */}
-      {/* 4. ระดับสิทธิ์ (บทบาท) *                                  */}
-      {/* 5. หอพักที่อนุญาตให้เข้าถึง *                             */}
-      {/* 6. สถานะการใช้งาน                                         */}
-      {/* ----------------------------------------------------------- */}
+      {/* ADD USER MODAL */}
       {isAddUserModalOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs no-print overflow-y-auto">
           <div className="bg-white rounded-3xl max-w-lg w-full p-6 sm:p-8 shadow-2xl border border-slate-100 my-8">
             <div className="flex items-center justify-between pb-3 mb-4 border-b border-slate-100">
               <h3 className="text-lg font-bold text-slate-900 flex items-center gap-2">
                 <UserPlus className="w-5 h-5 text-indigo-600" />
-                เพิ่มผู้ใช้งานใหม่
+                เพิ่มบัญชีผู้ใช้งานใหม่
               </h3>
               <button
                 onClick={() => setIsAddUserModalOpen(false)}
@@ -560,7 +546,6 @@ export const UsersPage: React.FC = () => {
             </div>
 
             <form onSubmit={handleCreateUser} className="space-y-4">
-              {/* Field 1: ชื่อ - นามสกุล * */}
               <div>
                 <label className="block text-xs font-semibold text-slate-700 mb-1">
                   ชื่อ - นามสกุล <span className="text-rose-500">*</span>
@@ -576,26 +561,31 @@ export const UsersPage: React.FC = () => {
                 />
               </div>
 
-              {/* Field 2: รหัสผ่านเริ่มต้น * */}
               <div>
                 <label className="block text-xs font-semibold text-slate-700 mb-1">
                   รหัสผ่านเริ่มต้น <span className="text-rose-500">*</span>
                 </label>
                 <div className="relative">
                   <input
-                    type="password"
+                    type={showNewPassword ? 'text' : 'password'}
                     value={newPassword}
                     onChange={(e) => setNewPassword(e.target.value)}
                     placeholder="กำหนดรหัสผ่านอย่างน้อย 4 ตัวอักษร"
-                    required
                     minLength={4}
-                    className="w-full text-xs p-2.5 rounded-xl border border-slate-300 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                    required
+                    className="w-full text-xs pl-9 pr-10 py-2.5 rounded-xl border border-slate-300 focus:outline-none focus:ring-2 focus:ring-indigo-500 font-mono"
                   />
-                  <KeyRound className="w-4 h-4 text-slate-400 absolute right-3 top-2.5 pointer-events-none" />
+                  <Lock className="w-4 h-4 text-slate-400 absolute left-3 top-2.5 pointer-events-none" />
+                  <button
+                    type="button"
+                    onClick={() => setShowNewPassword(!showNewPassword)}
+                    className="absolute right-3 top-2.5 text-slate-400 hover:text-slate-600 cursor-pointer"
+                  >
+                    {showNewPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                  </button>
                 </div>
               </div>
 
-              {/* Field 3: เบอร์โทรศัพท์ติดต่อ */}
               <div>
                 <label className="block text-xs font-semibold text-slate-700 mb-1">
                   เบอร์โทรศัพท์ติดต่อ
@@ -612,7 +602,6 @@ export const UsersPage: React.FC = () => {
                 </div>
               </div>
 
-              {/* Field 4: ระดับสิทธิ์ (บทบาท) * */}
               <div>
                 <label className="block text-xs font-semibold text-slate-700 mb-1">
                   ระดับสิทธิ์ (บทบาท) <span className="text-rose-500">*</span>
@@ -628,12 +617,11 @@ export const UsersPage: React.FC = () => {
                 </select>
               </div>
 
-              {/* Field 5: หอพักที่อนุญาตให้เข้าถึง * */}
               <div>
                 <label className="block text-xs font-semibold text-slate-700 mb-1">
                   หอพักที่อนุญาตให้เข้าถึง <span className="text-rose-500">*</span>
                 </label>
-                {(newRole === 'staff' || newRole === 'admin') ? (
+                {newRole === 'staff' || newRole === 'admin' ? (
                   <div className="p-3 rounded-xl border border-indigo-200 bg-indigo-50/70 text-xs text-indigo-900 flex items-start gap-2.5">
                     <Building2 className="w-4 h-4 text-indigo-600 shrink-0 mt-0.5" />
                     <div>
@@ -662,7 +650,6 @@ export const UsersPage: React.FC = () => {
                 )}
               </div>
 
-              {/* Action Buttons */}
               <div className="flex justify-end gap-2 pt-3 border-t border-slate-100">
                 <button
                   type="button"
@@ -677,7 +664,7 @@ export const UsersPage: React.FC = () => {
                   disabled={isCreating}
                   className="px-5 py-2 text-xs font-bold text-white bg-indigo-600 hover:bg-indigo-700 rounded-xl shadow-xs cursor-pointer disabled:opacity-60"
                 >
-                  {isCreating ? 'กำลังบันทึกลงฐานข้อมูล...' : 'บันทึกผู้ใช้'}
+                  {isCreating ? 'กำลังบันทึกลงฐานข้อมูล...' : 'บันทึกผู้ใช้งาน'}
                 </button>
               </div>
             </form>
@@ -685,9 +672,7 @@ export const UsersPage: React.FC = () => {
         </div>
       )}
 
-      {/* ----------------------------------------------------------- */}
-      {/* EDIT USER MODAL                                             */}
-      {/* ----------------------------------------------------------- */}
+      {/* EDIT USER MODAL */}
       {isEditUserModalOpen && editingUser && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs no-print overflow-y-auto">
           <div className="bg-white rounded-3xl max-w-lg w-full p-6 sm:p-8 shadow-2xl border border-slate-100 my-8">
@@ -705,7 +690,13 @@ export const UsersPage: React.FC = () => {
             </div>
 
             <form onSubmit={handleSaveEdit} className="space-y-4">
-              {/* Field 1: ชื่อ - นามสกุล * */}
+              {!editingUser.password && (
+                <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-amber-800 text-[11px] flex items-start gap-2">
+                  <AlertTriangle className="w-4 h-4 shrink-0 text-amber-600 mt-0.5" />
+                  <span>บัญชีนี้ยังไม่มีรหัสผ่าน กรุณากำหนดรหัสผ่านใหม่เพื่อให้สามารถเข้าสู่ระบบได้</span>
+                </div>
+              )}
+
               <div>
                 <label className="block text-xs font-semibold text-slate-700 mb-1">
                   ชื่อ - นามสกุล <span className="text-rose-500">*</span>
@@ -719,25 +710,29 @@ export const UsersPage: React.FC = () => {
                 />
               </div>
 
-              {/* Field 2: รหัสผ่านใหม่ (หากต้องการเปลี่ยน) */}
               <div>
                 <label className="block text-xs font-semibold text-slate-700 mb-1">
                   รหัสผ่านใหม่ (เว้นว่างไว้หากไม่ต้องการเปลี่ยน)
                 </label>
                 <div className="relative">
                   <input
-                    type="password"
+                    type={showEditPassword ? 'text' : 'password'}
                     value={editPassword}
                     onChange={(e) => setEditPassword(e.target.value)}
-                    placeholder="เว้นว่างไว้หากใช้รหัสผ่านเดิม"
-                    minLength={4}
-                    className="w-full text-xs p-2.5 rounded-xl border border-slate-300 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                    placeholder="กรอกรหัสผ่านใหม่อย่างน้อย 4 ตัวอักษร"
+                    className="w-full text-xs pl-9 pr-10 py-2.5 rounded-xl border border-slate-300 font-mono focus:outline-none focus:ring-2 focus:ring-indigo-500"
                   />
-                  <Lock className="w-3.5 h-3.5 text-slate-400 absolute right-3 top-3 pointer-events-none" />
+                  <Lock className="w-4 h-4 text-slate-400 absolute left-3 top-2.5 pointer-events-none" />
+                  <button
+                    type="button"
+                    onClick={() => setShowEditPassword(!showEditPassword)}
+                    className="absolute right-3 top-2.5 text-slate-400 hover:text-slate-600 cursor-pointer"
+                  >
+                    {showEditPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                  </button>
                 </div>
               </div>
 
-              {/* Field 3: เบอร์โทรศัพท์ติดต่อ */}
               <div>
                 <label className="block text-xs font-semibold text-slate-700 mb-1">
                   เบอร์โทรศัพท์ติดต่อ
@@ -754,7 +749,6 @@ export const UsersPage: React.FC = () => {
                 </div>
               </div>
 
-              {/* Field 4: ระดับสิทธิ์ (บทบาท) * */}
               <div>
                 <label className="block text-xs font-semibold text-slate-700 mb-1">
                   ระดับสิทธิ์ (บทบาท) <span className="text-rose-500">*</span>
@@ -770,12 +764,11 @@ export const UsersPage: React.FC = () => {
                 </select>
               </div>
 
-              {/* Field 5: หอพักที่อนุญาตให้เข้าถึง * */}
               <div>
                 <label className="block text-xs font-semibold text-slate-700 mb-1">
                   หอพักที่อนุญาตให้เข้าถึง <span className="text-rose-500">*</span>
                 </label>
-                {(editRole === 'staff' || editRole === 'admin') ? (
+                {editRole === 'staff' || editRole === 'admin' ? (
                   <div className="p-3 rounded-xl border border-indigo-200 bg-indigo-50/70 text-xs text-indigo-900 flex items-start gap-2.5">
                     <Building2 className="w-4 h-4 text-indigo-600 shrink-0 mt-0.5" />
                     <div>
@@ -804,7 +797,6 @@ export const UsersPage: React.FC = () => {
                 )}
               </div>
 
-              {/* Field 6: สถานะการใช้งาน */}
               <div>
                 <label className="block text-xs font-semibold text-slate-700 mb-1">
                   สถานะการใช้งาน
@@ -841,13 +833,11 @@ export const UsersPage: React.FC = () => {
         </div>
       )}
 
-      {/* ----------------------------------------------------------- */}
-      {/* DELETE CONFIRM MODAL                                        */}
-      {/* ----------------------------------------------------------- */}
+      {/* DELETE CONFIRM MODAL */}
       <ConfirmModal
         isOpen={isDeleteModalOpen}
         title="ยืนยันการลบผู้ใช้งาน"
-        message={`คุณต้องการลบผู้ใช้งาน "${userToDelete?.displayName}" หรือไม่? ข้อมูลผู้ใช้นี้จะถูกลบออกจากฐานข้อมูล Cloud Firestore อย่างถาวร`}
+        message={`คุณต้องการลบบัญชีผู้ใช้งาน "${userToDelete?.displayName}" หรือไม่? ข้อมูลผู้ใช้นี้จะถูกลบออกจากฐานข้อมูลระบบอย่างถาวร`}
         confirmText="ลบผู้ใช้งาน"
         cancelText="ยกเลิก"
         isDestructive={true}

@@ -18,17 +18,28 @@ import {
   serverTimestamp,
   addDoc,
   getDocFromServer,
+  getDocsFromServer,
+  deleteField,
+  Timestamp,
+  writeBatch,
 } from 'firebase/firestore';
-import { db, auth, isFirebaseConfigured } from './firebase';
+import { db } from './firebase';
+import {
+  checkAndReportFirestoreError,
+  checkDatabaseConnectivity,
+  reportSystemIssue,
+} from './systemStatus';
 import {
   WorkOrder,
   InventoryItem,
   InventoryTransaction,
   Property,
   UserProfile,
+  UserRole,
   TicketStatus,
   AuditLog,
   RepairCategory,
+  GalleryImage,
 } from '../types';
 
 // ============================================================================
@@ -61,19 +72,16 @@ export interface FirestoreErrorInfo {
 }
 
 export function handleFirestoreError(error: unknown, operationType: OperationType, path: string | null) {
-  const currentAuth = auth?.currentUser;
+  checkAndReportFirestoreError(error);
   const errInfo: FirestoreErrorInfo = {
     error: error instanceof Error ? error.message : String(error),
     authInfo: {
-      userId: currentAuth?.uid || null,
-      email: currentAuth?.email || null,
-      emailVerified: currentAuth?.emailVerified || null,
-      isAnonymous: currentAuth?.isAnonymous || null,
-      tenantId: currentAuth?.tenantId || null,
-      providerInfo: currentAuth?.providerData?.map((p) => ({
-        providerId: p.providerId,
-        email: p.email,
-      })) || [],
+      userId: null,
+      email: null,
+      emailVerified: null,
+      isAnonymous: null,
+      tenantId: null,
+      providerInfo: [],
     },
     operationType,
     path,
@@ -83,56 +91,79 @@ export function handleFirestoreError(error: unknown, operationType: OperationTyp
 }
 
 // ============================================================================
-// Validate Connection to Firestore (Firebase Skill Standard)
+// Validate Connection to Firestore
 // ============================================================================
 export async function testConnection(): Promise<boolean> {
-  if (!db) return false;
-  try {
-    await getDocFromServer(doc(db, 'test', 'connection'));
-    return true;
-  } catch (error) {
-    if (error instanceof Error && error.message.includes('the client is offline')) {
-      console.error('Please check your Firebase configuration.');
-      return false;
-    }
-    return true;
-  }
+  const status = await checkDatabaseConnectivity();
+  return status === 'online';
 }
 
 // ============================================================================
-// Base System Templates (No Mock Data - Direct Firestore Seeders)
+// Base System Constants (No Hardcoded Credentials - DB Only)
 // ============================================================================
-export const DEFAULT_PRIMARY_ADMIN: UserProfile = {
-  uid: 'user-admin-primary',
-  username: 'admin',
-  password: '213894120',
-  email: 'admin@dormcare.app',
-  displayName: 'ผู้ดูแลระบบหลัก (Admin)',
-  role: 'admin',
-  propertyIds: ['prop-main-01'],
-  phone: '081-234-5678',
-  isActive: true,
-  createdAt: '2026-01-01T00:00:00.000Z',
+export const PRIMARY_ADMIN_UID = 'user-admin-primary';
+
+// Role hierarchy rank from lowest to highest:
+// 1. resident = ผู้ใช้งาน (ระดับสิทธิ์น้อยสุด)
+// 2. staff = ช่างซ่อม / เจ้าหน้าที่ (ระดับสิทธิ์กลาง)
+// 3. admin = ผู้ดูแลระบบ (ระดับสิทธิ์มากสุด)
+export const ROLE_RANK_ASC: Record<UserRole, number> = {
+  resident: 1,
+  staff: 2,
+  admin: 3,
 };
 
-export const DEFAULT_SYSTEM_PROPERTY: Property = {
-  id: 'prop-main-01',
-  code: 'DORM-01',
-  name: 'หอพักหลัก (Main Dormitory)',
-  residentSelfWithdrawEnabled: true,
-  isActive: true,
-  createdAt: '2026-01-01T00:00:00.000Z',
-};
+export function sortUsersByRoleAndProperty(
+  users: UserProfile[],
+  properties: Property[]
+): UserProfile[] {
+  return [...users].sort((a, b) => {
+    // 1. ระดับสิทธิ์ (บทบาท) เรียงจากน้อยไปหามาก: resident (1) -> staff (2) -> admin (3)
+    const rankA = ROLE_RANK_ASC[a.role] ?? 99;
+    const rankB = ROLE_RANK_ASC[b.role] ?? 99;
+    if (rankA !== rankB) {
+      return rankA - rankB;
+    }
+
+    // 2. หอพักที่อนุญาตให้เข้าถึง เรียงจากน้อยไปหามาก
+    // (นับจำนวนหอพักที่เข้าถึงได้จากน้อยไปหามาก และเรียงตามรหัสหอพัก)
+    const countA = a.role === 'admin' || a.role === 'staff' ? 999 : (a.propertyIds?.length || 0);
+    const countB = b.role === 'admin' || b.role === 'staff' ? 999 : (b.propertyIds?.length || 0);
+
+    if (countA !== countB) {
+      return countA - countB;
+    }
+
+    const propNamesA = properties
+      .filter((p) => a.propertyIds?.includes(p.id))
+      .map((p) => p.code || p.name)
+      .sort()
+      .join(', ');
+    const propNamesB = properties
+      .filter((p) => b.propertyIds?.includes(p.id))
+      .map((p) => p.code || p.name)
+      .sort()
+      .join(', ');
+
+    const propComp = propNamesA.localeCompare(propNamesB, 'th');
+    if (propComp !== 0) {
+      return propComp;
+    }
+
+    // 3. ชื่อ - นามสกุล เรียง ก-ฮ
+    return (a.displayName || '').localeCompare(b.displayName || '', 'th');
+  });
+}
 
 export const DEFAULT_REPAIR_CATEGORIES: RepairCategory[] = [
-  { id: 'plumbing', name: 'ระบบประปา / สุขภัณฑ์ / ท่อตัน', isDefault: true },
-  { id: 'electrical', name: 'ระบบไฟฟ้า / หลอดไฟ / สวิตช์', isDefault: true },
-  { id: 'aircon', name: 'เครื่องปรับอากาศ / แอร์', isDefault: true },
-  { id: 'furniture', name: 'เฟอร์นิเจอร์ / ประตู / ลูกบิด / หน้าต่าง', isDefault: true },
-  { id: 'appliance', name: 'เครื่องใช้ไฟฟ้าส่วนกลาง', isDefault: true },
-  { id: 'structural', name: 'โครงสร้าง / ผนัง / ฝ้าเพดาน / หลังคา', isDefault: true },
-  { id: 'sanitary', name: 'ความสะอาด / ขยะ / สิ่งแวดล้อม', isDefault: true },
-  { id: 'other', name: 'อื่นๆ', isDefault: true },
+  { id: 'plumbing', name: 'ระบบประปา / สุขภัณฑ์ / ท่อตัน', isDefault: true, sortOrder: 0 },
+  { id: 'electrical', name: 'ระบบไฟฟ้า / หลอดไฟ / สวิตช์', isDefault: true, sortOrder: 1 },
+  { id: 'aircon', name: 'เครื่องปรับอากาศ / แอร์', isDefault: true, sortOrder: 2 },
+  { id: 'furniture', name: 'เฟอร์นิเจอร์ / ประตู / ลูกบิด / หน้าต่าง', isDefault: true, sortOrder: 3 },
+  { id: 'appliance', name: 'เครื่องใช้ไฟฟ้าส่วนกลาง', isDefault: true, sortOrder: 4 },
+  { id: 'structural', name: 'โครงสร้าง / ผนัง / ฝ้าเพดาน / หลังคา', isDefault: true, sortOrder: 5 },
+  { id: 'sanitary', name: 'ความสะอาด / ขยะ / สิ่งแวดล้อม', isDefault: true, sortOrder: 6 },
+  { id: 'other', name: 'อื่นๆ', isDefault: true, sortOrder: 7 },
 ];
 
 export const DEFAULT_INVENTORY_CATEGORIES = ['งานประปา', 'งานไฟฟ้า', 'งานเครื่องปรับอากาศ', 'งานเฟอร์นิเจอร์', 'งานสีและโครงสร้าง', 'งานสุขภัณฑ์'];
@@ -147,6 +178,26 @@ export function generateTicketCode(): string {
   const month = String(now.getMonth() + 1).padStart(2, '0');
   const randomSuffix = Math.floor(1000 + Math.random() * 9000);
   return `MC-${year}${month}-${randomSuffix}`;
+}
+
+export function normalizeTimestampValue(val: unknown): string {
+  if (!val) return '';
+  if (typeof val === 'string') return val;
+  if (val instanceof Timestamp) return val.toDate().toISOString();
+  if (typeof (val as { toDate?: () => Date }).toDate === 'function') {
+    return (val as { toDate: () => Date }).toDate().toISOString();
+  }
+  return String(val);
+}
+
+export function normalizeDocTimestamps<T extends Record<string, any>>(data: T): T {
+  const copy: Record<string, any> = { ...data };
+  for (const key of ['createdAt', 'updatedAt', 'closedAt', 'timestamp', 'expiresAt']) {
+    if (copy[key] !== undefined && copy[key] !== null) {
+      copy[key] = normalizeTimestampValue(copy[key]);
+    }
+  }
+  return copy as T;
 }
 
 export function cleanForFirestore<T>(input: T): T {
@@ -193,7 +244,7 @@ export async function withTimeout<T>(promise: Promise<T>, timeoutMs: number, fal
 
 // Compatibility helper for authContext
 export function getStoredUsers(): UserProfile[] {
-  return [DEFAULT_PRIMARY_ADMIN];
+  return [];
 }
 
 export function saveStoredUsers(_users: UserProfile[]): void {
@@ -201,7 +252,7 @@ export function saveStoredUsers(_users: UserProfile[]): void {
 }
 
 export function getStoredProperties(): Property[] {
-  return [DEFAULT_SYSTEM_PROPERTY];
+  return [];
 }
 
 export function saveStoredProperties(_props: Property[]): void {
@@ -212,55 +263,84 @@ export function saveStoredProperties(_props: Property[]): void {
 // Properties Service (Direct Firebase Cloud Firestore)
 // ============================================================================
 
-export async function fetchProperties(): Promise<Property[]> {
+export async function fetchProperties(userProfile?: UserProfile | null): Promise<Property[]> {
   if (!db) {
-    return [DEFAULT_SYSTEM_PROPERTY];
+    return [];
+  }
+  if (userProfile && userProfile.isActive === false) {
+    return [];
   }
   const colPath = 'properties';
+  const filterValidProp = (p: Property) =>
+    p.id !== 'prop-main-01' &&
+    p.code !== 'DORM-01' &&
+    !p.name?.includes('หอพักหลัก') &&
+    !p.name?.includes('Main Dormitory') &&
+    p.id !== 'prop-chula-01' &&
+    p.id !== 'prop-silom-02';
+
   try {
+    if (userProfile?.role === 'resident') {
+      const assignedIds = Array.from(new Set((userProfile.propertyIds || []).filter(Boolean)));
+      if (assignedIds.length === 0) return [];
+      const snaps = await Promise.all(
+        assignedIds.map((pid) =>
+          withTimeout(getDoc(doc(db!, colPath, pid)), 4000, null).catch(() => null)
+        )
+      );
+      return snaps
+        .filter((s): s is NonNullable<typeof s> => Boolean(s && s.exists()))
+        .map((d) => normalizeDocTimestamps({ ...d.data(), id: d.id } as Property))
+        .filter(filterValidProp);
+    }
+
     const colRef = collection(db, colPath);
     const snapshot = await withTimeout(getDocs(colRef), 5000, null);
     if (snapshot && !snapshot.empty) {
-      const remoteProps = snapshot.docs.map((d) => ({ ...d.data(), id: d.id } as Property));
-      const validProps = remoteProps.filter(
-        (p) => p.id !== 'prop-chula-01' && p.id !== 'prop-silom-02'
+      const remoteProps = snapshot.docs.map((d) =>
+        normalizeDocTimestamps({ ...d.data(), id: d.id } as Property)
       );
-      if (validProps.length > 0) {
-        return validProps;
-      }
+      return remoteProps.filter(filterValidProp);
     }
 
-    // Seed default property directly to Firestore
-    const docRef = doc(db, colPath, DEFAULT_SYSTEM_PROPERTY.id);
-    await setDoc(
-      docRef,
-      cleanForFirestore({
-        ...DEFAULT_SYSTEM_PROPERTY,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      }),
-      { merge: true }
-    );
-    return [DEFAULT_SYSTEM_PROPERTY];
+    return [];
   } catch (err) {
-    console.error('Failed to fetch properties from Firestore:', err);
-    return [DEFAULT_SYSTEM_PROPERTY];
+    console.error('Failed to fetch properties from database:', err);
+    checkAndReportFirestoreError(err);
+    return [];
   }
 }
 
-export async function saveProperty(property: Property): Promise<void> {
+export async function saveProperty(property: Property, isNew = false): Promise<void> {
   if (!db) return;
   const docPath = `properties/${property.id}`;
   try {
     const docRef = doc(db, 'properties', property.id);
-    await setDoc(
-      docRef,
-      cleanForFirestore({
-        ...property,
-        updatedAt: serverTimestamp(),
-      }),
-      { merge: true }
-    );
+    if (isNew) {
+      await setDoc(
+        docRef,
+        cleanForFirestore({
+          id: property.id,
+          code: property.code,
+          name: property.name,
+          residentSelfWithdrawEnabled: Boolean(property.residentSelfWithdrawEnabled),
+          isActive: property.isActive !== false,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        })
+      );
+    } else {
+      await updateDoc(
+        docRef,
+        cleanForFirestore({
+          code: property.code,
+          name: property.name,
+          residentSelfWithdrawEnabled: Boolean(property.residentSelfWithdrawEnabled),
+          isActive: property.isActive !== false,
+          updatedAt: serverTimestamp(),
+        })
+      );
+    }
   } catch (e) {
     handleFirestoreError(e, OperationType.WRITE, docPath);
   }
@@ -278,42 +358,86 @@ export async function deleteProperty(propertyId: string): Promise<void> {
 }
 
 // ============================================================================
-// Users Service (Direct Firebase Cloud Firestore)
+// Users Service (Direct Database Only - No Hardcoded Credential Fallbacks)
 // ============================================================================
+
+export async function fetchUserProfileFromServer(uid: string): Promise<UserProfile | null> {
+  if (!db) {
+    reportSystemIssue('offline', 'ไม่พบการเชื่อมต่อฐานข้อมูลในระบบ');
+    throw new Error('ไม่สามารถเชื่อมต่อฐานข้อมูลระบบได้');
+  }
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    reportSystemIssue('offline', 'อุปกรณ์ไม่ได้เชื่อมต่ออินเทอร์เน็ต');
+    throw new Error('ระบบอยู่ในสถานะออฟไลน์');
+  }
+
+  try {
+    const docRef = doc(db, 'users', uid);
+    const snap = await Promise.race([
+      getDocFromServer(docRef),
+      new Promise<never>((_, reject) =>
+        setTimeout(() => reject(new Error('client is offline (server read timeout)')), 7000)
+      ),
+    ]);
+
+    if (!snap.exists()) {
+      return null;
+    }
+
+    return normalizeDocTimestamps({ ...snap.data(), uid: snap.id } as UserProfile);
+  } catch (err) {
+    const issue = checkAndReportFirestoreError(err);
+    if (issue === 'quota_exceeded') {
+      throw new Error('โควต้าการใช้งานฐานข้อมูลประจำวันเต็มแล้ว');
+    }
+    if (issue === 'offline') {
+      throw new Error('ไม่สามารถเชื่อมต่อฐานข้อมูลระบบได้ (Offline)');
+    }
+    throw err;
+  }
+}
 
 export async function fetchUsersList(propertyId?: string): Promise<UserProfile[]> {
   if (!db) {
-    return [DEFAULT_PRIMARY_ADMIN];
+    reportSystemIssue('offline', 'ไม่พบการเชื่อมต่อฐานข้อมูลในระบบ');
+    return [];
   }
   const colPath = 'users';
   try {
     const colRef = collection(db, colPath);
-    const snap = await withTimeout(getDocs(colRef), 5000, null);
+    const snap = await Promise.race([
+      getDocsFromServer(colRef),
+      new Promise<never>((_, reject) =>
+        setTimeout(() => reject(new Error('client is offline (server list timeout)')), 7000)
+      ),
+    ]);
+
+    let remoteUsers: UserProfile[] = [];
     if (snap && !snap.empty) {
-      let remoteUsers = snap.docs.map((d) => ({ ...d.data(), uid: d.id } as UserProfile));
-      // Ensure primary admin always exists in Firestore
-      if (!remoteUsers.some((u) => u.username?.toLowerCase() === 'admin')) {
-        await saveUserProfile(DEFAULT_PRIMARY_ADMIN);
-        remoteUsers.unshift(DEFAULT_PRIMARY_ADMIN);
-      }
-      if (propertyId) {
-        remoteUsers = remoteUsers.filter((u) => u.propertyIds?.includes(propertyId));
-      }
-      return remoteUsers;
-    } else {
-      // Seed initial admin to Firestore
-      await saveUserProfile(DEFAULT_PRIMARY_ADMIN);
-      return [DEFAULT_PRIMARY_ADMIN];
+      remoteUsers = snap.docs.map((d) =>
+        normalizeDocTimestamps({ ...d.data(), uid: d.id } as UserProfile)
+      );
     }
+
+    if (propertyId) {
+      remoteUsers = remoteUsers.filter((u) => u.propertyIds?.includes(propertyId));
+    }
+    return remoteUsers;
   } catch (err) {
-    console.error('Error fetching users from Firestore:', err);
-    return [DEFAULT_PRIMARY_ADMIN];
+    console.error('Failed to fetch users list from database:', err);
+    checkAndReportFirestoreError(err);
+    return [];
   }
 }
 
-export function subscribeUsersList(callback: (users: UserProfile[]) => void): () => void {
+export function subscribeUsersList(
+  callback: (users: UserProfile[]) => void,
+  onError?: (error: unknown) => void
+): () => void {
   if (!db) {
-    callback([DEFAULT_PRIMARY_ADMIN]);
+    reportSystemIssue('offline', 'ไม่พบการเชื่อมต่อฐานข้อมูลในระบบ');
+    callback([]);
+    onError?.(new Error('Database not configured'));
     return () => {};
   }
   const colPath = 'users';
@@ -321,27 +445,56 @@ export function subscribeUsersList(callback: (users: UserProfile[]) => void): ()
     const colRef = collection(db, colPath);
     const unsubscribe = onSnapshot(
       colRef,
-      async (snapshot) => {
-        if (!snapshot.empty) {
-          const list = snapshot.docs.map((d) => ({ ...d.data(), uid: d.id } as UserProfile));
-          if (!list.some((u) => u.username?.toLowerCase() === 'admin')) {
-            await saveUserProfile(DEFAULT_PRIMARY_ADMIN);
-            list.unshift(DEFAULT_PRIMARY_ADMIN);
-          }
-          callback(list);
-        } else {
-          await saveUserProfile(DEFAULT_PRIMARY_ADMIN);
-          callback([DEFAULT_PRIMARY_ADMIN]);
-        }
+      (snapshot) => {
+        const list = snapshot.docs.map((d) =>
+          normalizeDocTimestamps({ ...d.data(), uid: d.id } as UserProfile)
+        );
+        callback(list);
       },
       (error) => {
-        handleFirestoreError(error, OperationType.GET, colPath);
+        console.warn('Users snapshot warning:', error);
+        checkAndReportFirestoreError(error);
+        callback([]);
+        onError?.(error);
       }
     );
     return unsubscribe;
   } catch (err) {
-    console.error('Failed to subscribe users list from Firestore:', err);
+    console.error('Failed to subscribe users list from database:', err);
+    checkAndReportFirestoreError(err);
+    callback([]);
+    onError?.(err);
     return () => {};
+  }
+}
+
+export async function createUserProfile(
+  user: Omit<UserProfile, 'createdAt' | 'updatedAt'>
+): Promise<void> {
+  if (!db) return;
+  const docPath = `users/${user.uid}`;
+  try {
+    const docRef = doc(db, 'users', user.uid);
+    const cleanEmail = (user.email || '').trim().toLowerCase();
+    const cleanPayload = cleanForFirestore({
+      uid: user.uid,
+      displayName: user.displayName.trim(),
+      role: user.role,
+      propertyIds: user.propertyIds || [],
+      phone: user.phone?.trim() || '',
+      isActive: user.isActive !== false,
+      ...(user.password !== undefined && user.password !== '' ? { password: user.password } : {}),
+      ...(cleanEmail ? { email: cleanEmail } : {}),
+      ...(user.username ? { username: user.username } : {}),
+      ...(user.building ? { building: user.building } : {}),
+      ...(user.floor ? { floor: user.floor } : {}),
+      ...(user.roomId ? { roomId: user.roomId } : {}),
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    await setDoc(docRef, cleanPayload);
+  } catch (e) {
+    handleFirestoreError(e, OperationType.CREATE, docPath);
   }
 }
 
@@ -350,11 +503,20 @@ export async function saveUserProfile(user: UserProfile): Promise<void> {
   const docPath = `users/${user.uid}`;
   try {
     const docRef = doc(db, 'users', user.uid);
-    const dataToSave = cleanForFirestore({
-      ...user,
-      updatedAt: serverTimestamp(),
-    });
-    await setDoc(docRef, dataToSave, { merge: true });
+    const existingSnap = await getDoc(docRef);
+    if (!existingSnap.exists()) {
+      await createUserProfile(user);
+    } else {
+      await updateUserProfile(user.uid, {
+        displayName: user.displayName,
+        role: user.role,
+        propertyIds: user.propertyIds,
+        phone: user.phone || '',
+        isActive: user.isActive !== false,
+        ...(user.password && user.password.trim() !== '' ? { password: user.password.trim() } : {}),
+        ...(user.email ? { email: user.email.trim().toLowerCase() } : {}),
+      });
+    }
   } catch (e) {
     handleFirestoreError(e, OperationType.WRITE, docPath);
   }
@@ -365,8 +527,14 @@ export async function updateUserProfile(uid: string, updates: Partial<UserProfil
   const docPath = `users/${uid}`;
   try {
     const docRef = doc(db, 'users', uid);
+    const { uid: _u, createdAt: _c, ...safeUpdates } = updates;
+    if (safeUpdates.password !== undefined && safeUpdates.password.trim() === '') {
+      delete safeUpdates.password;
+    }
     const dataToUpdate = cleanForFirestore({
-      ...updates,
+      ...safeUpdates,
+      ...(safeUpdates.displayName ? { displayName: safeUpdates.displayName.trim() } : {}),
+      ...(safeUpdates.email ? { email: safeUpdates.email.trim().toLowerCase() } : {}),
       updatedAt: serverTimestamp(),
     });
     await updateDoc(docRef, dataToUpdate);
@@ -395,7 +563,13 @@ export function subscribeWorkOrders(
   user: UserProfile | null,
   callback: (orders: WorkOrder[]) => void
 ): () => void {
-  if (!db) {
+  if (!db || !user) {
+    callback([]);
+    return () => {};
+  }
+
+  const isStaffOrAdmin = user.role === 'admin' || user.role === 'staff';
+  if (!isStaffOrAdmin && (!propertyId || propertyId === 'all')) {
     callback([]);
     return () => {};
   }
@@ -403,25 +577,32 @@ export function subscribeWorkOrders(
   const colPath = 'workOrders';
   try {
     const colRef = collection(db, colPath);
-    let q = query(colRef, where('propertyId', '==', propertyId));
+    let q;
 
-    if (user && user.role === 'resident') {
+    if (user.role === 'resident') {
       q = query(
         colRef,
         where('propertyId', '==', propertyId),
         where('requesterUid', '==', user.uid)
       );
+    } else if (!propertyId || propertyId === 'all') {
+      q = query(colRef);
+    } else {
+      q = query(colRef, where('propertyId', '==', propertyId));
     }
 
     const unsubscribe = onSnapshot(
       q,
       (snapshot) => {
-        const orders = snapshot.docs.map((d) => ({ ...d.data(), docId: d.id } as WorkOrder));
+        const orders = snapshot.docs.map((d) =>
+          normalizeDocTimestamps({ ...d.data(), docId: d.id } as WorkOrder)
+        );
         orders.sort((a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime());
         callback(orders);
       },
       (error) => {
-        console.error('WorkOrders snapshot error from Firestore:', error);
+        console.error('WorkOrders snapshot error:', error);
+        checkAndReportFirestoreError(error);
         callback([]);
       }
     );
@@ -429,7 +610,45 @@ export function subscribeWorkOrders(
     return unsubscribe;
   } catch (err) {
     console.error('Failed to setup WorkOrders snapshot:', err);
+    checkAndReportFirestoreError(err);
     callback([]);
+    return () => {};
+  }
+}
+
+export function subscribeWorkOrderById(
+  workOrderId: string,
+  callback: (order: WorkOrder | null) => void
+): () => void {
+  if (!db || !workOrderId) {
+    callback(null);
+    return () => {};
+  }
+
+  try {
+    const docRef = doc(db, 'workOrders', workOrderId);
+    const unsubscribe = onSnapshot(
+      docRef,
+      (snapshot) => {
+        if (snapshot.exists()) {
+          callback(
+            normalizeDocTimestamps({ ...snapshot.data(), docId: snapshot.id } as WorkOrder)
+          );
+        } else {
+          callback(null);
+        }
+      },
+      (error) => {
+        console.error('WorkOrder detail snapshot error:', error);
+        checkAndReportFirestoreError(error);
+        callback(null);
+      }
+    );
+    return unsubscribe;
+  } catch (err) {
+    console.error('Failed to setup WorkOrder detail snapshot:', err);
+    checkAndReportFirestoreError(err);
+    callback(null);
     return () => {};
   }
 }
@@ -438,7 +657,7 @@ export async function createWorkOrder(
   data: Omit<WorkOrder, 'docId' | 'id' | 'createdAt' | 'updatedAt'>
 ): Promise<string> {
   if (!db) {
-    throw new Error('ไม่สามารถเชื่อมต่อฐานข้อมูล Firebase Cloud Firestore ได้');
+    throw new Error('ไม่สามารถเชื่อมต่อฐานข้อมูลระบบได้');
   }
 
   const ticketId = generateTicketCode();
@@ -498,16 +717,34 @@ export async function updateWorkOrderStatus(
   extraUpdates: Partial<WorkOrder> = {}
 ): Promise<void> {
   if (!db) {
-    throw new Error('ไม่สามารถเชื่อมต่อฐานข้อมูล Firebase Cloud Firestore ได้');
+    throw new Error('ไม่สามารถเชื่อมต่อฐานข้อมูลระบบได้');
   }
 
   const docPath = `workOrders/${workOrder.id}`;
   try {
     const docRef = doc(db, 'workOrders', workOrder.id);
+    const { closedAt: _closedAt, closedByUid, closedByName, ...restUpdates } = extraUpdates;
+
+    const statusFields =
+      newStatus === 'completed'
+        ? {
+            closedAt: serverTimestamp(),
+            closedByUid: closedByUid || workOrder.closedByUid || user.uid,
+            closedByName: closedByName || workOrder.closedByName || user.displayName,
+          }
+        : workOrder.closedAt || workOrder.closedByUid || workOrder.closedByName
+        ? {
+            closedAt: deleteField(),
+            closedByUid: deleteField(),
+            closedByName: deleteField(),
+          }
+        : {};
+
     await updateDoc(
       docRef,
       cleanForFirestore({
-        ...extraUpdates,
+        ...restUpdates,
+        ...statusFields,
         status: newStatus,
         updatedAt: serverTimestamp(),
       })
@@ -519,7 +756,7 @@ export async function updateWorkOrderStatus(
       cleanForFirestore({
         ticketId: workOrder.id,
         status: newStatus,
-        note,
+        note: note.trim() || `เปลี่ยนสถานะใบงานเป็น ${newStatus}`,
         performedByUid: user.uid,
         performedByName: user.displayName,
         timestamp: serverTimestamp(),
@@ -527,6 +764,45 @@ export async function updateWorkOrderStatus(
     );
   } catch (e) {
     handleFirestoreError(e, OperationType.UPDATE, docPath);
+  }
+}
+
+export async function deleteWorkOrder(
+  workOrder: WorkOrder,
+  user: UserProfile
+): Promise<void> {
+  if (!db) {
+    throw new Error('ไม่สามารถเชื่อมต่อฐานข้อมูลระบบได้');
+  }
+  if (user.role !== 'admin' && user.role !== 'staff') {
+    throw new Error('เฉพาะผู้ดูแลระบบและเจ้าหน้าที่เท่านั้นที่มีสิทธิ์ลบใบแจ้งซ่อม');
+  }
+
+  const docPath = `workOrders/${workOrder.id}`;
+  try {
+    // Delete subcollection events first so no orphaned event documents remain
+    try {
+      const eventsSnap = await getDocs(collection(db, 'workOrders', workOrder.id, 'events'));
+      if (!eventsSnap.empty) {
+        await Promise.all(eventsSnap.docs.map((d) => deleteDoc(d.ref)));
+      }
+    } catch (evErr) {
+      console.warn('Could not clean up work order events:', evErr);
+    }
+
+    await deleteDoc(doc(db, 'workOrders', workOrder.id));
+
+    await createAuditLog({
+      propertyId: workOrder.propertyId,
+      action: 'delete_work_order',
+      targetType: 'workOrder',
+      targetId: workOrder.id,
+      details: `ลบใบแจ้งซ่อม ${workOrder.id} (ห้อง ${workOrder.room}: ${workOrder.description || workOrder.title})`,
+      performedByUid: user.uid,
+      performedByName: user.displayName,
+    });
+  } catch (e) {
+    handleFirestoreError(e, OperationType.DELETE, docPath);
   }
 }
 
@@ -538,7 +814,7 @@ export function subscribeInventory(
   propertyId: string,
   callback: (items: InventoryItem[]) => void
 ): () => void {
-  if (!db) {
+  if (!db || !propertyId) {
     callback([]);
     return () => {};
   }
@@ -546,16 +822,23 @@ export function subscribeInventory(
   const colPath = 'inventoryItems';
   try {
     const colRef = collection(db, colPath);
-    const q = query(colRef, where('propertyId', '==', propertyId));
+    const q =
+      propertyId === 'all'
+        ? query(colRef)
+        : query(colRef, where('propertyId', '==', propertyId));
 
     const unsubscribe = onSnapshot(
       q,
       (snapshot) => {
-        const items = snapshot.docs.map((d) => ({ ...d.data(), id: d.id } as InventoryItem));
+        const items = snapshot.docs.map((d) =>
+          normalizeDocTimestamps({ ...d.data(), id: d.id } as InventoryItem)
+        );
+        items.sort((a, b) => (a.itemCode || '').localeCompare(b.itemCode || '', 'th'));
         callback(items);
       },
       (error) => {
-        console.error('Inventory snapshot error from Firestore:', error);
+        console.error('Inventory snapshot error:', error);
+        checkAndReportFirestoreError(error);
         callback([]);
       }
     );
@@ -563,9 +846,209 @@ export function subscribeInventory(
     return unsubscribe;
   } catch (err) {
     console.error('Failed to setup inventory snapshot:', err);
+    checkAndReportFirestoreError(err);
     callback([]);
     return () => {};
   }
+}
+
+export interface WithdrawItemRequest {
+  itemId: string;
+  quantity: number;
+}
+
+export async function withdrawMultipleInventoryItemsAtomic(params: {
+  propertyId: string;
+  items: WithdrawItemRequest[];
+  ticketId: string | null;
+  workOrder?: WorkOrder | null;
+  reason: string;
+  type: 'withdraw_work_order' | 'withdraw_general' | 'withdraw_resident';
+  requesterUid?: string;
+  requesterName?: string;
+  requesterRoom?: string;
+  user: UserProfile;
+}): Promise<Array<{ itemId: string; itemCode: string; itemName: string; quantity: number; unit: string }>> {
+  const {
+    propertyId,
+    items,
+    ticketId,
+    workOrder,
+    reason,
+    type,
+    requesterUid,
+    requesterName,
+    requesterRoom,
+    user,
+  } = params;
+
+  if (!db) {
+    throw new Error('ไม่สามารถเชื่อมต่อฐานข้อมูลระบบได้');
+  }
+
+  // Merge duplicate itemId entries if any
+  const mergedMap = new Map<string, number>();
+  for (const entry of items) {
+    if (!entry.itemId || entry.quantity <= 0) {
+      throw new Error('จำนวนที่เบิกต้องมากกว่า 0');
+    }
+    mergedMap.set(entry.itemId, (mergedMap.get(entry.itemId) || 0) + entry.quantity);
+  }
+
+  const mergedItems = Array.from(mergedMap.entries()).map(([itemId, quantity]) => ({
+    itemId,
+    quantity,
+  }));
+
+  if (mergedItems.length === 0) {
+    throw new Error('กรุณาเลือกรายการพัสดุอย่างน้อย 1 รายการ');
+  }
+
+  const firestore = db;
+  const txColRef = collection(firestore, 'inventoryTransactions');
+  const withdrawnSummary: Array<{
+    itemId: string;
+    itemCode: string;
+    itemName: string;
+    quantity: number;
+    unit: string;
+  }> = [];
+
+  try {
+    await runTransaction(firestore, async (transaction) => {
+    // 1. ALL READS FIRST (Firestore transaction requirement)
+    const itemRefs = mergedItems.map((entry) => doc(firestore, 'inventoryItems', entry.itemId));
+    const itemSnapshots = await Promise.all(itemRefs.map((ref) => transaction.get(ref)));
+
+    const woDocRef = ticketId && workOrder ? doc(firestore, 'workOrders', workOrder.id) : null;
+    const woSnap = woDocRef ? await transaction.get(woDocRef) : null;
+
+    // 2. VALIDATIONS
+    const preparedItems: Array<{
+      ref: ReturnType<typeof doc>;
+      data: InventoryItem;
+      quantity: number;
+      previousQuantity: number;
+      newQuantity: number;
+    }> = [];
+
+    for (let i = 0; i < mergedItems.length; i++) {
+      const entry = mergedItems[i];
+      const snap = itemSnapshots[i];
+      if (!snap.exists()) {
+        throw new Error('ไม่พบข้อมูลวัสดุบางรายการในฐานข้อมูลระบบ');
+      }
+
+      const itemData = snap.data() as InventoryItem;
+      if (itemData.quantity < entry.quantity) {
+        throw new Error(
+          `สต็อก "${itemData.name}" ไม่เพียงพอ! คงเหลือเพียง ${itemData.quantity} ${itemData.unit} (ต้องการเบิก ${entry.quantity})`
+        );
+      }
+
+      preparedItems.push({
+        ref: itemRefs[i],
+        data: itemData,
+        quantity: entry.quantity,
+        previousQuantity: itemData.quantity,
+        newQuantity: itemData.quantity - entry.quantity,
+      });
+    }
+
+    if (woDocRef && (!woSnap || !woSnap.exists())) {
+      throw new Error('ไม่พบใบแจ้งซ่อมนี้ในระบบ');
+    }
+
+    // 3. ALL WRITES
+    const nowIso = new Date().toISOString();
+    const newMaterialEntries = preparedItems.map((p) => ({
+      itemId: p.data.id || p.ref.id,
+      itemCode: p.data.itemCode,
+      itemName: p.data.name,
+      quantity: p.quantity,
+      unit: p.data.unit,
+      withdrawnAt: nowIso,
+      withdrawnByName: user.displayName,
+    }));
+
+    for (const p of preparedItems) {
+      const itemId = p.data.id || p.ref.id;
+      const txDocRef = doc(txColRef);
+
+      transaction.update(p.ref, {
+        quantity: p.newQuantity,
+        updatedAt: serverTimestamp(),
+      });
+
+      transaction.set(txDocRef, {
+        id: txDocRef.id,
+        propertyId: propertyId || p.data.propertyId || 'central',
+        itemId,
+        itemCode: p.data.itemCode,
+        itemName: p.data.name,
+        type,
+        quantity: p.quantity,
+        previousQuantity: p.previousQuantity,
+        newQuantity: p.newQuantity,
+        ticketId,
+        reason,
+        requesterUid: requesterUid || null,
+        requesterName: requesterName || null,
+        requesterRoom: requesterRoom || null,
+        performedByUid: user.uid,
+        performedByName: user.displayName,
+        createdAt: serverTimestamp(),
+      });
+
+      withdrawnSummary.push({
+        itemId,
+        itemCode: p.data.itemCode,
+        itemName: p.data.name,
+        quantity: p.quantity,
+        unit: p.data.unit,
+      });
+    }
+
+    if (woDocRef && woSnap) {
+      const woData = woSnap.data() as WorkOrder;
+      const existingMaterials = Array.isArray(woData.materialsUsed) ? woData.materialsUsed : [];
+      const updatedMaterials = [...existingMaterials, ...newMaterialEntries];
+
+      transaction.update(woDocRef, {
+        materialsUsed: updatedMaterials,
+        updatedAt: serverTimestamp(),
+      });
+    }
+    });
+  } catch (err) {
+    checkAndReportFirestoreError(err);
+    throw err;
+  }
+
+  // Record timeline event for work order withdrawal
+  if (ticketId && workOrder && withdrawnSummary.length > 0) {
+    try {
+      const itemsText = withdrawnSummary
+        .map((s) => `${s.itemName} x${s.quantity} ${s.unit}`)
+        .join(', ');
+      const note = `เบิกพัสดุ ${withdrawnSummary.length} รายการ: ${itemsText}`.slice(0, 950);
+      await addDoc(
+        collection(firestore, 'workOrders', workOrder.id, 'events'),
+        cleanForFirestore({
+          ticketId: workOrder.id,
+          status: workOrder.status,
+          note,
+          performedByUid: user.uid,
+          performedByName: user.displayName,
+          timestamp: serverTimestamp(),
+        })
+      );
+    } catch (evErr) {
+      console.warn('Could not append material withdrawal event:', evErr);
+    }
+  }
+
+  return withdrawnSummary;
 }
 
 export async function withdrawInventoryItemAtomic(params: {
@@ -575,88 +1058,16 @@ export async function withdrawInventoryItemAtomic(params: {
   ticketId: string | null;
   workOrder?: WorkOrder | null;
   reason: string;
-  type: 'withdraw_work_order' | 'withdraw_resident';
+  type: 'withdraw_work_order' | 'withdraw_general' | 'withdraw_resident';
   requesterUid?: string;
   requesterName?: string;
   requesterRoom?: string;
   user: UserProfile;
 }): Promise<void> {
-  const { propertyId, itemId, quantity, ticketId, workOrder, reason, type, requesterUid, requesterName, requesterRoom, user } = params;
-
-  if (quantity <= 0) {
-    throw new Error('จำนวนที่เบิกต้องมากกว่า 0');
-  }
-  if (!db) {
-    throw new Error('ไม่สามารถเชื่อมต่อฐานข้อมูล Firebase Cloud Firestore ได้');
-  }
-
-  const firestore = db;
-  const itemDocRef = doc(firestore, 'inventoryItems', itemId);
-  const txColRef = collection(firestore, 'inventoryTransactions');
-  const txDocRef = doc(txColRef);
-
-  await runTransaction(firestore, async (transaction) => {
-    const itemSnapshot = await transaction.get(itemDocRef);
-    if (!itemSnapshot.exists()) {
-      throw new Error('ไม่พบข้อมูลวัสดุชิ้นนี้ใน Cloud Firestore');
-    }
-
-    const itemData = itemSnapshot.data() as InventoryItem;
-    if (itemData.quantity < quantity) {
-      throw new Error(`สต็อกไม่เพียงพอ! คงเหลือเพียง ${itemData.quantity} ${itemData.unit} (ต้องการเบิก ${quantity})`);
-    }
-
-    const previousQuantity = itemData.quantity;
-    const newQuantity = previousQuantity - quantity;
-
-    transaction.update(itemDocRef, {
-      quantity: newQuantity,
-      updatedAt: serverTimestamp(),
-    });
-
-    transaction.set(txDocRef, {
-      id: txDocRef.id,
-      propertyId,
-      itemId,
-      itemCode: itemData.itemCode,
-      itemName: itemData.name,
-      type,
-      quantity,
-      previousQuantity,
-      newQuantity,
-      unitPrice: itemData.unitPrice || 0,
-      totalValue: quantity * (itemData.unitPrice || 0),
-      ticketId,
-      reason,
-      requesterUid: requesterUid || null,
-      requesterName: requesterName || null,
-      requesterRoom: requesterRoom || null,
-      performedByUid: user.uid,
-      performedByName: user.displayName,
-      createdAt: serverTimestamp(),
-    });
-
-    if (ticketId && workOrder) {
-      const woDocRef = doc(firestore, 'workOrders', workOrder.id);
-      const updatedMaterials = [
-        ...(workOrder.materialsUsed || []),
-        {
-          itemId,
-          itemCode: itemData.itemCode,
-          itemName: itemData.name,
-          quantity,
-          unit: itemData.unit,
-          unitPrice: itemData.unitPrice,
-          withdrawnAt: new Date().toISOString(),
-          withdrawnByName: user.displayName,
-        },
-      ];
-
-      transaction.update(woDocRef, {
-        materialsUsed: updatedMaterials,
-        updatedAt: serverTimestamp(),
-      });
-    }
+  const { itemId, quantity, ...rest } = params;
+  await withdrawMultipleInventoryItemsAtomic({
+    ...rest,
+    items: [{ itemId, quantity }],
   });
 }
 
@@ -664,14 +1075,13 @@ export async function receiveInventoryItem(params: {
   propertyId: string;
   itemId: string;
   quantity: number;
-  unitPrice: number;
   reason: string;
   user: UserProfile;
 }): Promise<void> {
-  const { propertyId, itemId, quantity, unitPrice, reason, user } = params;
+  const { propertyId, itemId, quantity, reason, user } = params;
 
   if (!db) {
-    throw new Error('ไม่สามารถเชื่อมต่อฐานข้อมูล Firebase Cloud Firestore ได้');
+    throw new Error('ไม่สามารถเชื่อมต่อฐานข้อมูลระบบได้');
   }
 
   const firestore = db;
@@ -679,38 +1089,40 @@ export async function receiveInventoryItem(params: {
   const txColRef = collection(firestore, 'inventoryTransactions');
   const txRef = doc(txColRef);
 
-  await runTransaction(firestore, async (transaction) => {
-    const snap = await transaction.get(itemRef);
-    if (!snap.exists()) throw new Error('ไม่พบข้อมูลวัสดุใน Cloud Firestore');
-    const data = snap.data() as InventoryItem;
-    const prev = data.quantity;
-    const next = prev + quantity;
+  try {
+    await runTransaction(firestore, async (transaction) => {
+      const snap = await transaction.get(itemRef);
+      if (!snap.exists()) throw new Error('ไม่พบข้อมูลวัสดุในฐานข้อมูลระบบ');
+      const data = snap.data() as InventoryItem;
+      const prev = data.quantity;
+      const next = prev + quantity;
 
-    transaction.update(itemRef, {
-      quantity: next,
-      unitPrice: unitPrice > 0 ? unitPrice : data.unitPrice,
-      updatedAt: serverTimestamp(),
-    });
+      transaction.update(itemRef, {
+        quantity: next,
+        updatedAt: serverTimestamp(),
+      });
 
-    transaction.set(txRef, {
-      id: txRef.id,
-      propertyId,
-      itemId,
-      itemCode: data.itemCode,
-      itemName: data.name,
-      type: 'receive',
-      quantity,
-      previousQuantity: prev,
-      newQuantity: next,
-      unitPrice,
-      totalValue: quantity * unitPrice,
-      ticketId: null,
-      reason,
-      performedByUid: user.uid,
-      performedByName: user.displayName,
-      createdAt: serverTimestamp(),
+      transaction.set(txRef, {
+        id: txRef.id,
+        propertyId,
+        itemId,
+        itemCode: data.itemCode,
+        itemName: data.name,
+        type: 'receive',
+        quantity,
+        previousQuantity: prev,
+        newQuantity: next,
+        ticketId: null,
+        reason,
+        performedByUid: user.uid,
+        performedByName: user.displayName,
+        createdAt: serverTimestamp(),
+      });
     });
-  });
+  } catch (err) {
+    checkAndReportFirestoreError(err);
+    throw err;
+  }
 }
 
 export async function adjustInventoryItem(params: {
@@ -726,7 +1138,7 @@ export async function adjustInventoryItem(params: {
     throw new Error('จำนวนสต็อกคงเหลือต้องไม่ติดลบ');
   }
   if (!db) {
-    throw new Error('ไม่สามารถเชื่อมต่อฐานข้อมูล Firebase Cloud Firestore ได้');
+    throw new Error('ไม่สามารถเชื่อมต่อฐานข้อมูลระบบได้');
   }
 
   const firestore = db;
@@ -734,37 +1146,45 @@ export async function adjustInventoryItem(params: {
   const txColRef = collection(firestore, 'inventoryTransactions');
   const txRef = doc(txColRef);
 
-  await runTransaction(firestore, async (transaction) => {
-    const snap = await transaction.get(itemRef);
-    if (!snap.exists()) throw new Error('ไม่พบข้อมูลวัสดุใน Cloud Firestore');
-    const data = snap.data() as InventoryItem;
-    const prev = data.quantity;
-    const diff = newQuantity - prev;
+  try {
+    await runTransaction(firestore, async (transaction) => {
+      const snap = await transaction.get(itemRef);
+      if (!snap.exists()) throw new Error('ไม่พบข้อมูลวัสดุในฐานข้อมูลระบบ');
+      const data = snap.data() as InventoryItem;
+      const prev = data.quantity;
+      const diff = newQuantity - prev;
 
-    transaction.update(itemRef, {
-      quantity: newQuantity,
-      updatedAt: serverTimestamp(),
-    });
+      transaction.update(itemRef, {
+        quantity: newQuantity,
+        updatedAt: serverTimestamp(),
+      });
 
-    transaction.set(txRef, {
-      id: txRef.id,
-      propertyId,
-      itemId,
-      itemCode: data.itemCode,
-      itemName: data.name,
-      type: 'adjustment',
-      quantity: Math.abs(diff),
-      previousQuantity: prev,
-      newQuantity,
-      unitPrice: data.unitPrice || 0,
-      totalValue: Math.abs(diff) * (data.unitPrice || 0),
-      ticketId: null,
-      reason: `${reason} (ปรับจาก ${prev} เป็น ${newQuantity})`,
-      performedByUid: user.uid,
-      performedByName: user.displayName,
-      createdAt: serverTimestamp(),
+      transaction.set(txRef, {
+        id: txRef.id,
+        propertyId,
+        itemId,
+        itemCode: data.itemCode,
+        itemName: data.name,
+        type: 'adjustment',
+        quantity: Math.abs(diff),
+        previousQuantity: prev,
+        newQuantity,
+        ticketId: null,
+        reason: `${reason} (ปรับจาก ${prev} เป็น ${newQuantity})`,
+        performedByUid: user.uid,
+        performedByName: user.displayName,
+        createdAt: serverTimestamp(),
+      });
     });
-  });
+  } catch (err) {
+    checkAndReportFirestoreError(err);
+    throw err;
+  }
+}
+
+export function estimateBase64SizeKb(dataUrl: string): number {
+  if (!dataUrl) return 0;
+  return Math.max(1, Math.round((dataUrl.length * 3) / 4 / 1024));
 }
 
 export async function createInventoryItem(params: {
@@ -773,74 +1193,410 @@ export async function createInventoryItem(params: {
 }): Promise<InventoryItem> {
   const { item, user } = params;
   if (!db) {
-    throw new Error('ไม่สามารถเชื่อมต่อฐานข้อมูล Firebase Cloud Firestore ได้');
+    throw new Error('ไม่สามารถเชื่อมต่อฐานข้อมูลระบบได้');
   }
 
   const newItemId = `item-${Date.now()}`;
   const nowIso = new Date().toISOString();
 
+  let resolvedImageId = item.imageId;
+  if (item.imageUrl && !resolvedImageId) {
+    const uploaded = await uploadGalleryImage({
+      imageUrl: item.imageUrl,
+      fileName: `${item.itemCode} - ${item.name}`.slice(0, 150),
+      user,
+    });
+    resolvedImageId = uploaded.id;
+  }
+
   const newItem: InventoryItem = {
     ...item,
+    ...(resolvedImageId ? { imageId: resolvedImageId } : {}),
     id: newItemId,
     createdAt: nowIso,
     updatedAt: nowIso,
   };
 
-  const docRef = doc(db, 'inventoryItems', newItemId);
-  await setDoc(
-    docRef,
-    cleanForFirestore({
-      ...newItem,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    })
-  );
-
-  if (newItem.quantity > 0) {
-    const txColRef = collection(db, 'inventoryTransactions');
-    await addDoc(
-      txColRef,
+  try {
+    const docRef = doc(db, 'inventoryItems', newItemId);
+    await setDoc(
+      docRef,
       cleanForFirestore({
-        propertyId: newItem.propertyId,
-        itemId: newItem.id,
-        itemCode: newItem.itemCode,
-        itemName: newItem.name,
-        type: 'receive',
-        quantity: newItem.quantity,
-        previousQuantity: 0,
-        newQuantity: newItem.quantity,
-        unitPrice: newItem.unitPrice,
-        totalValue: newItem.quantity * newItem.unitPrice,
-        ticketId: null,
-        reason: 'ยอดยกมา / เพิ่มรายการวัสดุใหม่เข้าคลัง',
-        performedByUid: user.uid,
-        performedByName: user.displayName,
+        ...newItem,
         createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
       })
     );
+
+    if (newItem.quantity > 0) {
+      const txColRef = collection(db, 'inventoryTransactions');
+      const txRef = doc(txColRef);
+      await setDoc(
+        txRef,
+        cleanForFirestore({
+          id: txRef.id,
+          propertyId: newItem.propertyId,
+          itemId: newItem.id,
+          itemCode: newItem.itemCode,
+          itemName: newItem.name,
+          type: 'receive',
+          quantity: newItem.quantity,
+          previousQuantity: 0,
+          newQuantity: newItem.quantity,
+          ticketId: null,
+          reason: 'ยอดยกมา / เพิ่มรายการวัสดุใหม่เข้าคลัง',
+          performedByUid: user.uid,
+          performedByName: user.displayName,
+          createdAt: serverTimestamp(),
+        })
+      );
+    }
+
+    return newItem;
+  } catch (err) {
+    checkAndReportFirestoreError(err);
+    throw err;
+  }
+}
+
+export async function updateInventoryItem(
+  itemId: string,
+  updates: Partial<InventoryItem>
+): Promise<void> {
+  if (!db) return;
+  const docPath = `inventoryItems/${itemId}`;
+  try {
+    const docRef = doc(db, 'inventoryItems', itemId);
+    const { id: _id, propertyId: _pid, createdAt: _ca, ...safeUpdates } = updates;
+    await updateDoc(
+      docRef,
+      cleanForFirestore({
+        ...safeUpdates,
+        updatedAt: serverTimestamp(),
+      })
+    );
+  } catch (e) {
+    handleFirestoreError(e, OperationType.UPDATE, docPath);
+  }
+}
+
+export async function deleteInventoryItemImage(itemId: string): Promise<void> {
+  if (!db) return;
+  const docPath = `inventoryItems/${itemId}`;
+  try {
+    const docRef = doc(db, 'inventoryItems', itemId);
+    await updateDoc(docRef, {
+      imageUrl: deleteField(),
+      imageId: deleteField(),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (e) {
+    handleFirestoreError(e, OperationType.UPDATE, docPath);
+  }
+}
+
+export async function deleteInventoryItem(itemId: string, user?: UserProfile | null): Promise<void> {
+  if (!db) return;
+  const docPath = `inventoryItems/${itemId}`;
+  try {
+    const docRef = doc(db, 'inventoryItems', itemId);
+    const snap = await getDoc(docRef);
+    if (snap.exists()) {
+      const data = snap.data() as InventoryItem;
+      if (data.imageUrl && !data.imageId) {
+        // Preserve legacy item image in Firestore File Store so user can review/delete orphaned image in Gallery
+        const gallerySnap = await getDocs(collection(db, 'galleryImages'));
+        const alreadyExists = gallerySnap.docs.some((d) => d.data()?.imageUrl === data.imageUrl);
+        if (!alreadyExists) {
+          const imgId = `img-${Date.now()}-${Math.floor(Math.random() * 1000)}`;
+          await setDoc(
+            doc(db, 'galleryImages', imgId),
+            cleanForFirestore({
+              id: imgId,
+              imageUrl: data.imageUrl,
+              fileName: `${data.itemCode || 'MAT'} - ${data.name || 'วัสดุ'}`.slice(0, 150),
+              sizeKb: estimateBase64SizeKb(data.imageUrl),
+              uploadedByUid: user?.uid || 'system',
+              uploadedByName: user?.displayName || 'ระบบ',
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            })
+          );
+        }
+      }
+    }
+    await deleteDoc(docRef);
+  } catch (e) {
+    handleFirestoreError(e, OperationType.DELETE, docPath);
+  }
+}
+
+// ============================================================================
+// Gallery Images (Firestore File Store)
+// ============================================================================
+
+export function subscribeGalleryImages(callback: (images: GalleryImage[]) => void): () => void {
+  if (!db) {
+    callback([]);
+    return () => {};
   }
 
-  return newItem;
+  try {
+    const colRef = collection(db, 'galleryImages');
+    const unsub = onSnapshot(
+      colRef,
+      (snapshot) => {
+        const list = snapshot.docs.map((d) =>
+          normalizeDocTimestamps({ ...d.data(), id: d.id } as GalleryImage)
+        );
+        list.sort((a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime());
+        callback(list);
+      },
+      (err) => {
+        console.warn('Gallery images snapshot error:', err);
+        checkAndReportFirestoreError(err);
+      }
+    );
+    return unsub;
+  } catch (e) {
+    console.warn('Failed to listen to galleryImages:', e);
+    checkAndReportFirestoreError(e);
+    return () => {};
+  }
 }
 
-export async function deleteInventoryItem(itemId: string): Promise<void> {
+export async function uploadGalleryImage(params: {
+  imageUrl: string;
+  fileName: string;
+  sizeKb?: number;
+  user: UserProfile;
+}): Promise<GalleryImage> {
+  if (!db) {
+    throw new Error('ไม่สามารถเชื่อมต่อฐานข้อมูลระบบได้');
+  }
+  const id = `img-${Date.now()}-${Math.floor(100 + Math.random() * 900)}`;
+  const cleanName = (params.fileName || `image-${Date.now()}`).trim().slice(0, 150);
+  const sizeKb = typeof params.sizeKb === 'number' ? params.sizeKb : estimateBase64SizeKb(params.imageUrl);
+  const nowIso = new Date().toISOString();
+
+  const record: GalleryImage = {
+    id,
+    imageUrl: params.imageUrl,
+    fileName: cleanName || 'unnamed-image.jpg',
+    sizeKb,
+    uploadedByUid: params.user.uid,
+    uploadedByName: params.user.displayName || 'ผู้ใช้งาน',
+    createdAt: nowIso,
+    updatedAt: nowIso,
+  };
+
+  try {
+    await setDoc(
+      doc(db, 'galleryImages', id),
+      cleanForFirestore({
+        ...record,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      })
+    );
+    return record;
+  } catch (err) {
+    checkAndReportFirestoreError(err);
+    throw err;
+  }
+}
+
+export async function updateGalleryImageName(imageId: string, fileName: string): Promise<void> {
   if (!db) return;
-  const docRef = doc(db, 'inventoryItems', itemId);
-  await deleteDoc(docRef);
+  const clean = fileName.trim().slice(0, 150);
+  if (!clean) throw new Error('ชื่อไฟล์ต้องไม่เว้นว่าง');
+  const docPath = `galleryImages/${imageId}`;
+  try {
+    await updateDoc(doc(db, 'galleryImages', imageId), {
+      fileName: clean,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (e) {
+    handleFirestoreError(e, OperationType.UPDATE, docPath);
+  }
 }
 
-export async function fetchTransactions(propertyId: string): Promise<InventoryTransaction[]> {
-  if (!db) return [];
+export async function linkGalleryImageToItem(
+  itemId: string,
+  image: { imageId?: string; imageUrl: string }
+): Promise<void> {
+  if (!db) return;
+  const docPath = `inventoryItems/${itemId}`;
+  try {
+    await updateDoc(
+      doc(db, 'inventoryItems', itemId),
+      cleanForFirestore({
+        imageUrl: image.imageUrl,
+        ...(image.imageId ? { imageId: image.imageId } : {}),
+        updatedAt: serverTimestamp(),
+      })
+    );
+  } catch (e) {
+    handleFirestoreError(e, OperationType.UPDATE, docPath);
+  }
+}
+
+export async function unlinkGalleryImageFromItem(itemId: string): Promise<void> {
+  return deleteInventoryItemImage(itemId);
+}
+
+export async function deleteGalleryImageAndUnlink(params: {
+  imageId: string;
+  linkedItemIds: string[];
+  isVirtualLegacy?: boolean;
+}): Promise<void> {
+  if (!db) return;
+  const { imageId, linkedItemIds, isVirtualLegacy } = params;
+  try {
+    const batch = writeBatch(db);
+    for (const itemId of linkedItemIds) {
+      batch.update(doc(db, 'inventoryItems', itemId), {
+        imageUrl: deleteField(),
+        imageId: deleteField(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+    if (!isVirtualLegacy) {
+      batch.delete(doc(db, 'galleryImages', imageId));
+    }
+    await batch.commit();
+  } catch (err) {
+    checkAndReportFirestoreError(err);
+    throw err;
+  }
+}
+
+export async function deleteUnlinkedGalleryImages(imageIds: string[]): Promise<void> {
+  if (!db || imageIds.length === 0) return;
+  try {
+    const batch = writeBatch(db);
+    for (const id of imageIds) {
+      batch.delete(doc(db, 'galleryImages', id));
+    }
+    await batch.commit();
+  } catch (err) {
+    checkAndReportFirestoreError(err);
+    throw err;
+  }
+}
+
+export async function syncLegacyInventoryImagesToGallery(
+  items: InventoryItem[],
+  existingImages: GalleryImage[],
+  user: UserProfile
+): Promise<number> {
+  if (!db) return 0;
+  const urlToImageId = new Map<string, string>();
+  const existingIds = new Set<string>();
+  for (const img of existingImages) {
+    existingIds.add(img.id);
+    if (!urlToImageId.has(img.imageUrl)) {
+      urlToImageId.set(img.imageUrl, img.id);
+    }
+  }
+
+  let syncedCount = 0;
+  const batch = writeBatch(db);
+  let hasBatchWrites = false;
+
+  for (const item of items) {
+    if (!item.imageUrl) continue;
+    const alreadyLinkedById = Boolean(item.imageId && existingIds.has(item.imageId));
+    if (alreadyLinkedById) continue;
+
+    let targetImageId = urlToImageId.get(item.imageUrl);
+    if (!targetImageId) {
+      targetImageId = `img-${Date.now()}-${Math.floor(1000 + Math.random() * 9000)}-${syncedCount}`;
+      urlToImageId.set(item.imageUrl, targetImageId);
+      existingIds.add(targetImageId);
+      batch.set(
+        doc(db, 'galleryImages', targetImageId),
+        cleanForFirestore({
+          id: targetImageId,
+          imageUrl: item.imageUrl,
+          fileName: `${item.itemCode} - ${item.name}`.slice(0, 150),
+          sizeKb: estimateBase64SizeKb(item.imageUrl),
+          uploadedByUid: user.uid,
+          uploadedByName: user.displayName || 'ผู้ใช้งาน',
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        })
+      );
+      syncedCount++;
+      hasBatchWrites = true;
+    }
+
+    if (item.imageId !== targetImageId) {
+      batch.update(doc(db, 'inventoryItems', item.id), {
+        imageId: targetImageId,
+        updatedAt: serverTimestamp(),
+      });
+      hasBatchWrites = true;
+    }
+  }
+
+  if (hasBatchWrites) {
+    await batch.commit();
+  }
+
+  return syncedCount;
+}
+
+export async function fetchTransactions(propertyId: string = 'all'): Promise<InventoryTransaction[]> {
+  if (!db || !propertyId) return [];
   try {
     const colRef = collection(db, 'inventoryTransactions');
-    const q = query(colRef, where('propertyId', '==', propertyId));
+    const q = propertyId === 'all' ? query(colRef) : query(colRef, where('propertyId', '==', propertyId));
     const snap = await getDocs(q);
-    const list = snap.docs.map((d) => ({ ...d.data(), id: d.id } as InventoryTransaction));
+    const list = snap.docs.map((d) =>
+      normalizeDocTimestamps({ ...d.data(), id: d.id } as InventoryTransaction)
+    );
     list.sort((a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime());
     return list;
   } catch (err) {
-    console.error('Failed to fetch transactions from Firestore:', err);
+    console.error('Failed to fetch transactions from database:', err);
+    checkAndReportFirestoreError(err);
     return [];
+  }
+}
+
+export function subscribeTransactions(
+  propertyId: string = 'all',
+  callback: (txs: InventoryTransaction[]) => void
+): () => void {
+  if (!db || !propertyId) {
+    callback([]);
+    return () => {};
+  }
+  try {
+    const colRef = collection(db, 'inventoryTransactions');
+    const q = propertyId === 'all' ? query(colRef) : query(colRef, where('propertyId', '==', propertyId));
+    const unsubscribe = onSnapshot(
+      q,
+      (snapshot) => {
+        const list = snapshot.docs.map((d) =>
+          normalizeDocTimestamps({ ...d.data(), id: d.id } as InventoryTransaction)
+        );
+        list.sort((a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime());
+        callback(list);
+      },
+      (error) => {
+        console.error('Transactions snapshot error:', error);
+        checkAndReportFirestoreError(error);
+        callback([]);
+      }
+    );
+    return unsubscribe;
+  } catch (err) {
+    console.error('Failed to subscribe transactions from database:', err);
+    checkAndReportFirestoreError(err);
+    callback([]);
+    return () => {};
   }
 }
 
@@ -856,7 +1612,124 @@ export function saveStoredCategories(categories: string[]): void {
   cachedInventoryCategories = categories;
   if (!db) return;
   const docRef = doc(db, 'systemConfig', 'inventoryCategories');
-  setDoc(docRef, cleanForFirestore({ categories, updatedAt: serverTimestamp() }), { merge: true }).catch(() => {});
+  setDoc(docRef, cleanForFirestore({ categories, updatedAt: serverTimestamp() })).catch(() => {});
+}
+
+export function subscribeInventoryCategories(callback: (cats: string[]) => void): () => void {
+  callback(cachedInventoryCategories);
+  if (!db) return () => {};
+
+  try {
+    const docRef = doc(db, 'systemConfig', 'inventoryCategories');
+    const unsub = onSnapshot(
+      docRef,
+      (snap) => {
+        if (snap.exists()) {
+          const data = snap.data();
+          if (data && Array.isArray(data.categories) && data.categories.length > 0) {
+            cachedInventoryCategories = data.categories;
+            callback(data.categories);
+            return;
+          }
+        }
+        callback(cachedInventoryCategories);
+      },
+      (err) => {
+        console.warn('Inventory categories snapshot error:', err);
+        checkAndReportFirestoreError(err);
+      }
+    );
+    return unsub;
+  } catch (e) {
+    console.warn('Failed to listen to inventoryCategories:', e);
+    checkAndReportFirestoreError(e);
+    return () => {};
+  }
+}
+
+export async function updateInventoryCategory(
+  oldCategory: string,
+  newCategory: string
+): Promise<void> {
+  const cleanOld = oldCategory.trim();
+  const cleanNew = newCategory.trim();
+  if (!cleanNew || cleanOld === cleanNew) return;
+
+  cachedInventoryCategories = cachedInventoryCategories.map((c) =>
+    c === cleanOld ? cleanNew : c
+  );
+  saveStoredCategories(cachedInventoryCategories);
+
+  if (!db) return;
+  try {
+    const colRef = collection(db, 'inventoryItems');
+    const q = query(colRef, where('category', '==', cleanOld));
+    const snap = await getDocs(q);
+    if (!snap.empty) {
+      const updates = snap.docs.map((d) =>
+        updateDoc(d.ref, {
+          category: cleanNew,
+          updatedAt: serverTimestamp(),
+        })
+      );
+      await Promise.all(updates);
+    }
+  } catch (err) {
+    console.error('Failed to update category across items in Firestore:', err);
+  }
+}
+
+export async function deleteInventoryCategory(
+  categoryToDelete: string,
+  fallbackCategory: string = 'อื่นๆ'
+): Promise<void> {
+  const cleanTarget = categoryToDelete.trim();
+  cachedInventoryCategories = cachedInventoryCategories.filter((c) => c !== cleanTarget);
+  if (!cachedInventoryCategories.includes(fallbackCategory)) {
+    cachedInventoryCategories.push(fallbackCategory);
+  }
+  saveStoredCategories(cachedInventoryCategories);
+
+  if (!db) return;
+  try {
+    const colRef = collection(db, 'inventoryItems');
+    const q = query(colRef, where('category', '==', cleanTarget));
+    const snap = await getDocs(q);
+    if (!snap.empty) {
+      const updates = snap.docs.map((d) =>
+        updateDoc(d.ref, {
+          category: fallbackCategory,
+          updatedAt: serverTimestamp(),
+        })
+      );
+      await Promise.all(updates);
+    }
+  } catch (err) {
+    console.error('Failed to reassign category for deleted items in Firestore:', err);
+  }
+}
+
+export function sortRepairCategories(cats: RepairCategory[]): RepairCategory[] {
+  const defaultIndexMap = new Map(DEFAULT_REPAIR_CATEGORIES.map((c, idx) => [c.id, idx]));
+  return [...cats].sort((a, b) => {
+    const orderA =
+      typeof a.sortOrder === 'number'
+        ? a.sortOrder
+        : defaultIndexMap.has(a.id)
+          ? defaultIndexMap.get(a.id)!
+          : 1000;
+    const orderB =
+      typeof b.sortOrder === 'number'
+        ? b.sortOrder
+        : defaultIndexMap.has(b.id)
+          ? defaultIndexMap.get(b.id)!
+          : 1000;
+    if (orderA !== orderB) return orderA - orderB;
+    const timeA = a.createdAt || '';
+    const timeB = b.createdAt || '';
+    if (timeA !== timeB) return timeA.localeCompare(timeB);
+    return a.name.localeCompare(b.name, 'th');
+  });
 }
 
 export function getStoredRepairCategories(): RepairCategory[] {
@@ -864,11 +1737,11 @@ export function getStoredRepairCategories(): RepairCategory[] {
 }
 
 export function saveStoredRepairCategories(cats: RepairCategory[]): void {
-  cachedRepairCategories = cats;
+  cachedRepairCategories = sortRepairCategories(cats);
 }
 
 export function subscribeRepairCategories(callback: (cats: RepairCategory[]) => void): () => void {
-  callback(cachedRepairCategories);
+  callback(sortRepairCategories(cachedRepairCategories));
 
   if (!db) return () => {};
 
@@ -878,23 +1751,28 @@ export function subscribeRepairCategories(callback: (cats: RepairCategory[]) => 
       colRef,
       async (snapshot) => {
         if (!snapshot.empty) {
-          const remoteCats = snapshot.docs.map((d) => ({ ...d.data(), id: d.id } as RepairCategory));
+          const remoteCats = sortRepairCategories(
+            snapshot.docs.map((d) =>
+              normalizeDocTimestamps({ ...d.data(), id: d.id } as RepairCategory)
+            )
+          );
           cachedRepairCategories = remoteCats;
           callback(remoteCats);
-        } else if (db) {
-          // Seed standard categories into Firestore
-          for (const cat of DEFAULT_REPAIR_CATEGORIES) {
-            await setDoc(doc(db, 'repairCategories', cat.id), cleanForFirestore(cat));
-          }
+        } else {
+          // Return defaults immediately; seeding is handled by staff/admin sync
           cachedRepairCategories = [...DEFAULT_REPAIR_CATEGORIES];
           callback(DEFAULT_REPAIR_CATEGORIES);
         }
       },
-      (err) => console.warn('Repair categories snapshot error:', err)
+      (err) => {
+        console.warn('Repair categories snapshot error:', err);
+        checkAndReportFirestoreError(err);
+      }
     );
     return unsub;
   } catch (e) {
-    console.warn('Failed to listen to repairCategories in Firestore:', e);
+    console.warn('Failed to listen to repairCategories:', e);
+    checkAndReportFirestoreError(e);
     return () => {};
   }
 }
@@ -902,14 +1780,19 @@ export function subscribeRepairCategories(callback: (cats: RepairCategory[]) => 
 export async function createRepairCategory(name: string): Promise<RepairCategory> {
   const cleanName = name.trim();
   const id = `cat-${Date.now()}`;
+  const maxOrder = cachedRepairCategories.reduce(
+    (max, c, idx) => Math.max(max, typeof c.sortOrder === 'number' ? c.sortOrder : idx),
+    -1
+  );
   const newCat: RepairCategory = {
     id,
     name: cleanName,
     isDefault: false,
+    sortOrder: maxOrder + 1,
     createdAt: new Date().toISOString(),
   };
 
-  cachedRepairCategories.push(newCat);
+  cachedRepairCategories = sortRepairCategories([...cachedRepairCategories, newCat]);
 
   if (db) {
     try {
@@ -917,6 +1800,8 @@ export async function createRepairCategory(name: string): Promise<RepairCategory
       await setDoc(docRef, cleanForFirestore(newCat));
     } catch (err) {
       console.error('Firestore createRepairCategory error:', err);
+      checkAndReportFirestoreError(err);
+      throw err;
     }
   }
 
@@ -934,8 +1819,48 @@ export async function updateRepairCategory(id: string, newName: string): Promise
       await updateDoc(docRef, { name: newName.trim(), updatedAt: serverTimestamp() });
     } catch (err) {
       console.error('Firestore updateRepairCategory error:', err);
+      checkAndReportFirestoreError(err);
+      throw err;
     }
   }
+}
+
+export async function reorderRepairCategories(orderedCategories: RepairCategory[]): Promise<RepairCategory[]> {
+  const normalized = orderedCategories.map((cat, index) => ({
+    ...cat,
+    sortOrder: index,
+  }));
+
+  cachedRepairCategories = normalized;
+
+  if (db) {
+    try {
+      const batch = writeBatch(db);
+      for (let i = 0; i < normalized.length; i++) {
+        const cat = normalized[i];
+        const docRef = doc(db, 'repairCategories', cat.id);
+        batch.set(
+          docRef,
+          cleanForFirestore({
+            id: cat.id,
+            name: cat.name,
+            isDefault: Boolean(cat.isDefault),
+            sortOrder: i,
+            ...(cat.createdAt ? {} : { createdAt: new Date().toISOString() }),
+            updatedAt: serverTimestamp(),
+          }),
+          { merge: true }
+        );
+      }
+      await batch.commit();
+    } catch (err) {
+      console.error('Firestore reorderRepairCategories error:', err);
+      checkAndReportFirestoreError(err);
+      throw err;
+    }
+  }
+
+  return normalized;
 }
 
 export async function deleteRepairCategory(id: string): Promise<void> {
@@ -947,6 +1872,8 @@ export async function deleteRepairCategory(id: string): Promise<void> {
       await deleteDoc(docRef);
     } catch (err) {
       console.error('Firestore deleteRepairCategory error:', err);
+      checkAndReportFirestoreError(err);
+      throw err;
     }
   }
 }
@@ -1017,10 +1944,13 @@ export interface UploadSystemDataResult {
   syncedAt: string;
 }
 
-export async function uploadSystemDataToDatabase(): Promise<UploadSystemDataResult> {
+export async function uploadSystemDataToDatabase(
+  callerRole: UserRole = 'admin'
+): Promise<UploadSystemDataResult> {
   const syncedAt = new Date().toISOString();
 
   if (!db) {
+    reportSystemIssue('offline', 'ไม่พบการเชื่อมต่อฐานข้อมูลระบบ');
     return {
       success: false,
       uploadedAdmin: false,
@@ -1029,127 +1959,138 @@ export async function uploadSystemDataToDatabase(): Promise<UploadSystemDataResu
       uploadedInventoryCategoriesCount: 0,
       cleanedMockOrdersCount: 0,
       cleanedMockItemsCount: 0,
-      message: 'ไม่พบการเชื่อมต่อ Firebase Cloud Firestore',
+      message: 'ไม่พบการเชื่อมต่อฐานข้อมูลระบบ',
+      syncedAt,
+    };
+  }
+
+  if (callerRole === 'resident') {
+    return {
+      success: false,
+      uploadedAdmin: false,
+      uploadedProperty: false,
+      uploadedCategoriesCount: 0,
+      uploadedInventoryCategoriesCount: 0,
+      cleanedMockOrdersCount: 0,
+      cleanedMockItemsCount: 0,
+      message: 'เฉพาะผู้ดูแลระบบหรือเจ้าหน้าที่เท่านั้นที่สามารถซิงค์ข้อมูลระบบได้',
       syncedAt,
     };
   }
 
   try {
-    // 1. Upload Primary Admin account to Firestore
-    const adminRef = doc(db, 'users', DEFAULT_PRIMARY_ADMIN.uid);
-    await setDoc(
-      adminRef,
-      cleanForFirestore({
-        ...DEFAULT_PRIMARY_ADMIN,
-        updatedAt: serverTimestamp(),
-      }),
-      { merge: true }
-    );
-
-    // 2. Upload Default System Property to Firestore
-    const propRef = doc(db, 'properties', DEFAULT_SYSTEM_PROPERTY.id);
-    await setDoc(
-      propRef,
-      cleanForFirestore({
-        ...DEFAULT_SYSTEM_PROPERTY,
-        updatedAt: serverTimestamp(),
-      }),
-      { merge: true }
-    );
-
-    // 3. Upload Standard Repair Categories to Firestore
+    // 1. Seed missing Standard Repair Categories to database
     for (const cat of DEFAULT_REPAIR_CATEGORIES) {
       const catRef = doc(db, 'repairCategories', cat.id);
+      const catSnap = await getDoc(catRef);
+      if (!catSnap.exists()) {
+        await setDoc(
+          catRef,
+          cleanForFirestore({
+            id: cat.id,
+            name: cat.name,
+            isDefault: Boolean(cat.isDefault),
+            sortOrder: cat.sortOrder ?? 0,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          })
+        );
+      }
+    }
+
+    // 2. Seed Standard Inventory Categories to database if missing
+    const invCatRef = doc(db, 'systemConfig', 'inventoryCategories');
+    const invCatSnap = await getDoc(invCatRef);
+    if (!invCatSnap.exists() || !Array.isArray(invCatSnap.data()?.categories)) {
       await setDoc(
-        catRef,
+        invCatRef,
         cleanForFirestore({
-          ...cat,
+          categories: DEFAULT_INVENTORY_CATEGORIES,
           updatedAt: serverTimestamp(),
-        }),
-        { merge: true }
+        })
       );
     }
 
-    // 4. Upload Standard Inventory Categories & Metadata to Firestore
-    const invCatRef = doc(db, 'systemConfig', 'inventoryCategories');
-    await setDoc(
-      invCatRef,
-      cleanForFirestore({
-        categories: DEFAULT_INVENTORY_CATEGORIES,
-        updatedAt: serverTimestamp(),
-      }),
-      { merge: true }
-    );
+    let cleanedMockOrdersCount = 0;
+    let cleanedMockItemsCount = 0;
+    const uploadedAdmin = false;
 
-    const statusRef = doc(db, 'systemConfig', 'status');
-    await setDoc(
-      statusRef,
-      cleanForFirestore({
-        systemName: 'DormCare Dormitory Maintenance & Inventory System',
-        systemVersion: '2.5.0',
-        initializedAt: syncedAt,
-        lastSyncedAt: syncedAt,
-        hasMockData: false,
-        adminUsername: DEFAULT_PRIMARY_ADMIN.username,
-        defaultPropertyCode: DEFAULT_SYSTEM_PROPERTY.code,
-        status: 'active',
-        databaseBound: true,
-        updatedAt: serverTimestamp(),
-      }),
-      { merge: true }
-    );
-
-    // 5. Purge any legacy mock records from Firestore
-    const legacyMockPropIds = ['prop-chula-01', 'prop-silom-02'];
-    for (const mockId of legacyMockPropIds) {
+    // 3. Admin-only system status & legacy mock cleanup (accounts & passwords stay strictly in DB)
+    if (callerRole === 'admin') {
       try {
-        await deleteDoc(doc(db, 'properties', mockId));
+        await deleteDoc(doc(db, 'properties', 'prop-main-01'));
       } catch (_) {}
-    }
 
-    const legacyMockWoIds = [
-      'wo-doc-001',
-      'wo-doc-002',
-      'wo-doc-003',
-      'wo-doc-004',
-      'MC-202610-0001',
-      'MC-202610-0002',
-      'MC-202610-0003',
-      'MC-202610-0004',
-    ];
-    for (const mockWoId of legacyMockWoIds) {
-      try {
-        await deleteDoc(doc(db, 'workOrders', mockWoId));
-      } catch (_) {}
-    }
+      const statusRef = doc(db, 'systemConfig', 'status');
+      await setDoc(
+        statusRef,
+        cleanForFirestore({
+          systemName: 'DormCare Dormitory Maintenance & Inventory System',
+          systemVersion: '2.5.0',
+          initializedAt: syncedAt,
+          lastSyncedAt: syncedAt,
+          hasMockData: false,
+          adminUsername: 'admin',
+          status: 'active',
+          databaseBound: true,
+          updatedAt: serverTimestamp(),
+        })
+      );
 
-    const legacyMockItemIds = ['item-001', 'item-002', 'item-003', 'item-004', 'item-005'];
-    for (const mockItemId of legacyMockItemIds) {
-      try {
-        await deleteDoc(doc(db, 'inventoryItems', mockItemId));
-      } catch (_) {}
-    }
+      const legacyMockPropIds = ['prop-main-01', 'prop-chula-01', 'prop-silom-02'];
+      for (const mockId of legacyMockPropIds) {
+        try {
+          await deleteDoc(doc(db, 'properties', mockId));
+        } catch (_) {}
+      }
 
-    const legacyMockTxIds = ['tx-001', 'tx-002', 'tx-003'];
-    for (const mockTxId of legacyMockTxIds) {
-      try {
-        await deleteDoc(doc(db, 'inventoryTransactions', mockTxId));
-      } catch (_) {}
+      const legacyMockWoIds = [
+        'wo-doc-001',
+        'wo-doc-002',
+        'wo-doc-003',
+        'wo-doc-004',
+        'MC-202610-0001',
+        'MC-202610-0002',
+        'MC-202610-0003',
+        'MC-202610-0004',
+      ];
+      for (const mockWoId of legacyMockWoIds) {
+        try {
+          await deleteDoc(doc(db, 'workOrders', mockWoId));
+        } catch (_) {}
+      }
+      cleanedMockOrdersCount = legacyMockWoIds.length;
+
+      const legacyMockItemIds = ['item-001', 'item-002', 'item-003', 'item-004', 'item-005'];
+      for (const mockItemId of legacyMockItemIds) {
+        try {
+          await deleteDoc(doc(db, 'inventoryItems', mockItemId));
+        } catch (_) {}
+      }
+      cleanedMockItemsCount = legacyMockItemIds.length;
+
+      const legacyMockTxIds = ['tx-001', 'tx-002', 'tx-003'];
+      for (const mockTxId of legacyMockTxIds) {
+        try {
+          await deleteDoc(doc(db, 'inventoryTransactions', mockTxId));
+        } catch (_) {}
+      }
     }
 
     return {
       success: true,
-      uploadedAdmin: true,
-      uploadedProperty: true,
+      uploadedAdmin,
+      uploadedProperty: false,
       uploadedCategoriesCount: DEFAULT_REPAIR_CATEGORIES.length,
       uploadedInventoryCategoriesCount: DEFAULT_INVENTORY_CATEGORIES.length,
-      cleanedMockOrdersCount: legacyMockWoIds.length,
-      cleanedMockItemsCount: legacyMockItemIds.length,
-      message: 'ผูกข้อมูลจริงกับ Firebase Cloud Firestore เรียบร้อย ปราศจากข้อมูลจำลอง',
+      cleanedMockOrdersCount,
+      cleanedMockItemsCount,
+      message: 'ซิงค์ข้อมูลพื้นฐานกับฐานข้อมูลระบบเรียบร้อย ปราศจากข้อมูลจำลอง',
       syncedAt,
     };
   } catch (error) {
-    console.error('Error uploading baseline data to Firestore:', error);
+    console.error('Error uploading baseline data:', error);
+    checkAndReportFirestoreError(error);
     return {
       success: false,
       uploadedAdmin: false,

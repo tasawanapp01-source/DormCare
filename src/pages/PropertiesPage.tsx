@@ -95,16 +95,12 @@ export const PropertiesPage: React.FC = () => {
     setSelfWithdraw(false);
 
     try {
-      await saveProperty(newProp);
+      await saveProperty(newProp, true);
       showToast('success', 'เพิ่มหอพักสำเร็จ', `หอพัก [${newProp.code}] ${newProp.name}`);
       await refreshUserData();
     } catch (err: unknown) {
-      console.warn('saveProperty error note:', err);
-      // ข้อมูลได้รับการบันทึกลง local storage แล้ว
-      showToast('success', 'เพิ่มหอพักสำเร็จ', `หอพัก [${newProp.code}] ${newProp.name}`);
-      try {
-        await refreshUserData();
-      } catch (_) {}
+      console.error('saveProperty error:', err);
+      showToast('error', 'เพิ่มหอพักไม่สำเร็จ', err instanceof Error ? err.message : 'ไม่สามารถบันทึกข้อมูลหอพักได้');
     }
   };
 
@@ -151,15 +147,12 @@ export const PropertiesPage: React.FC = () => {
     setEditingProperty(null);
 
     try {
-      await saveProperty(updated);
+      await saveProperty(updated, false);
       showToast('success', 'บันทึกการแก้ไขสำเร็จ', `อัปเดตข้อมูล [${updated.code}] ${updated.name} เรียบร้อยแล้ว`);
       await refreshUserData();
     } catch (err: unknown) {
-      console.warn('saveProperty edit note:', err);
-      showToast('success', 'บันทึกการแก้ไขสำเร็จ', `อัปเดตข้อมูล [${updated.code}] ${updated.name} เรียบร้อยแล้ว`);
-      try {
-        await refreshUserData();
-      } catch (_) {}
+      console.error('saveProperty edit error:', err);
+      showToast('error', 'บันทึกการแก้ไขไม่สำเร็จ', err instanceof Error ? err.message : 'ไม่สามารถอัปเดตข้อมูลหอพักได้');
     }
   };
 

@@ -14,7 +14,6 @@ export function validateWorkOrderInput(data: {
   building?: string;
   room: string;
   description: string;
-  urgency: string;
   imagesCount: number;
 }): ValidationResult {
   const errors: Record<string, string> = {};
@@ -27,9 +26,6 @@ export function validateWorkOrderInput(data: {
   }
   if (!data.room || data.room.trim().length === 0) {
     errors.room = 'กรุณาระบุเลขห้องหรือจุดที่พบปัญหา';
-  }
-  if (!data.urgency) {
-    errors.urgency = 'กรุณาระบุระดับความเร่งด่วน';
   }
   if (data.imagesCount > 2) {
     errors.images = 'แนบรูปภาพประกอบได้ไม่เกิน 2 รูปเท่านั้น ตามข้อกำหนดพื้นที่จัดเก็บฟรี';
@@ -103,7 +99,7 @@ export function validateExternalContractor(data: {
 
 export function validateUserCreation(data: {
   displayName: string;
-  password?: string;
+  password: string;
   phone?: string;
   role: string;
   propertyIds: string[];
@@ -114,15 +110,16 @@ export function validateUserCreation(data: {
     errors.displayName = 'กรุณาระบุชื่อ - นามสกุลจริงอย่างน้อย 2 ตัวอักษร';
   }
 
-  if (data.password === undefined || data.password.trim().length < 4) {
-    errors.password = 'รหัสผ่านเริ่มต้นต้องมีความยาวอย่างน้อย 4 ตัวอักษร';
+  const cleanPass = (data.password || '').trim();
+  if (!cleanPass || cleanPass.length < 4) {
+    errors.password = 'กรุณากำหนดรหัสผ่านอย่างน้อย 4 ตัวอักษร';
   }
 
   if (!data.role) {
     errors.role = 'กรุณาเลือกระดับสิทธิ์ (บทบาท)';
   }
 
-  if (!data.propertyIds || data.propertyIds.length === 0) {
+  if (data.role === 'resident' && (!data.propertyIds || data.propertyIds.length === 0)) {
     errors.propertyIds = 'กรุณาเลือกหอพักที่อนุญาตให้เข้าถึงอย่างน้อย 1 แห่ง';
   }
 

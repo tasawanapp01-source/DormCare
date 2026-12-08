@@ -38,17 +38,17 @@ export const ReportsPage: React.FC = () => {
   const [reportType, setReportType] = useState<'monthly' | 'weekly' | 'custom'>('monthly');
 
   useEffect(() => {
-    if (!activePropertyId) return;
+    if (!activePropertyId || !userProfile) return;
 
-    const unsubOrders = subscribeWorkOrders(activePropertyId, null, (orders) => {
+    const unsubOrders = subscribeWorkOrders(activePropertyId, userProfile, (orders) => {
       setWorkOrders(orders);
     });
 
-    const unsubInv = subscribeInventory(activePropertyId, (inv) => {
+    const unsubInv = subscribeInventory('all', (inv) => {
       setInventoryItems(inv);
     });
 
-    fetchTransactions(activePropertyId).then((txs) => {
+    fetchTransactions('all').then((txs) => {
       setTransactions(txs);
     });
 
@@ -56,7 +56,7 @@ export const ReportsPage: React.FC = () => {
       unsubOrders();
       unsubInv();
     };
-  }, [activePropertyId]);
+  }, [activePropertyId, userProfile]);
 
   // Handle preset range buttons
   const setRangeThisMonth = () => {
@@ -103,12 +103,6 @@ export const ReportsPage: React.FC = () => {
     categoryCounts[catName] = (categoryCounts[catName] || 0) + 1;
   });
 
-  // Breakdown by Urgency
-  const urgencyCounts: Record<string, number> = {};
-  filteredOrders.forEach((w) => {
-    urgencyCounts[w.urgency] = (urgencyCounts[w.urgency] || 0) + 1;
-  });
-
   // Breakdown by Technician
   const techCounts: Record<string, number> = {};
   filteredOrders.forEach((w) => {
@@ -118,11 +112,8 @@ export const ReportsPage: React.FC = () => {
 
   // Material consumption
   const workOrderWithdrawals = filteredTransactions.filter((t) => t.type === 'withdraw_work_order');
+  const generalWithdrawals = filteredTransactions.filter((t) => t.type === 'withdraw_general');
   const residentWithdrawals = filteredTransactions.filter((t) => t.type === 'withdraw_resident');
-  const totalWithdrawnValue = [...workOrderWithdrawals, ...residentWithdrawals].reduce(
-    (sum, t) => sum + (t.totalValue || 0),
-    0
-  );
 
   const handlePrint = () => {
     window.print();
@@ -138,7 +129,7 @@ export const ReportsPage: React.FC = () => {
             รายงานสรุปงานซ่อมและคลังวัสดุ
           </h2>
           <p className="text-xs sm:text-sm text-slate-500 mt-1">
-            สรุปข้อมูลสถิติใบงานซ่อม อะไหล่ที่ใช้ และการประเมินค่าใช้จ่ายพร้อมพิมพ์ / บันทึกเป็น PDF
+            สรุปข้อมูลสถิติใบงานซ่อมและการเบิกใช้วัสดุพร้อมพิมพ์ / บันทึกเป็น PDF
           </p>
         </div>
 
@@ -266,7 +257,7 @@ export const ReportsPage: React.FC = () => {
         </div>
 
         {/* Detailed Breakdown Tables */}
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
           {/* By Category */}
           <div className="border border-slate-200 rounded-2xl p-4 bg-slate-50/50">
             <h4 className="text-xs font-bold text-slate-800 uppercase tracking-wider mb-2">
@@ -279,25 +270,6 @@ export const ReportsPage: React.FC = () => {
                 Object.entries(categoryCounts).map(([cat, count]) => (
                   <div key={cat} className="flex justify-between py-1 border-b border-slate-200/60">
                     <span className="text-slate-600">{cat}</span>
-                    <strong className="text-slate-900">{count} งาน</strong>
-                  </div>
-                ))
-              )}
-            </div>
-          </div>
-
-          {/* By Urgency */}
-          <div className="border border-slate-200 rounded-2xl p-4 bg-slate-50/50">
-            <h4 className="text-xs font-bold text-slate-800 uppercase tracking-wider mb-2">
-              แยกตามระดับความเร่งด่วน
-            </h4>
-            <div className="space-y-1.5 text-xs">
-              {Object.entries(urgencyCounts).length === 0 ? (
-                <div className="text-slate-400 py-2">ไม่มีข้อมูลงานซ่อม</div>
-              ) : (
-                Object.entries(urgencyCounts).map(([urg, count]) => (
-                  <div key={urg} className="flex justify-between py-1 border-b border-slate-200/60">
-                    <span className="text-slate-600">{urg}</span>
                     <strong className="text-slate-900">{count} งาน</strong>
                   </div>
                 ))
@@ -331,21 +303,24 @@ export const ReportsPage: React.FC = () => {
             <h3 className="text-sm font-bold text-slate-900 uppercase tracking-wider">
               2. สรุปการเบิกใช้วัสดุและอะไหล่ (Materials Consumption)
             </h3>
-            <div className="text-xs font-bold text-slate-800 bg-slate-100 px-3 py-1 rounded-lg">
-              มูลค่าวัสดุที่เบิกใช้รวม: ฿{totalWithdrawnValue.toLocaleString()}
-            </div>
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 mb-4">
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 mb-4">
             <div className="p-4 rounded-2xl border border-slate-200 bg-amber-50/40 text-xs">
               <div className="font-bold text-amber-950 mb-1">
                 การเบิกใช้ในใบแจ้งซ่อม (โดยช่างประจำหอ)
               </div>
-              <div className="text-lg font-bold text-amber-800">
+              <div className="text-lg font-bold text-amber-800 font-mono tabular-nums">
                 {workOrderWithdrawals.length} รายการ
               </div>
-              <div className="text-[11px] text-slate-500 mt-0.5">
-                มูลค่า: ฿{workOrderWithdrawals.reduce((s, t) => s + (t.totalValue || 0), 0).toLocaleString()}
+            </div>
+
+            <div className="p-4 rounded-2xl border border-slate-200 bg-purple-50/40 text-xs">
+              <div className="font-bold text-purple-950 mb-1">
+                การเบิกวัสดุนอกเหนือจากงานซ่อม
+              </div>
+              <div className="text-lg font-bold text-purple-800 font-mono tabular-nums">
+                {generalWithdrawals.length} รายการ
               </div>
             </div>
 
@@ -353,11 +328,8 @@ export const ReportsPage: React.FC = () => {
               <div className="font-bold text-teal-950 mb-1">
                 การเบิกของใช้จำเป็น (โดยผู้พักอาศัยไม่มีใบงาน)
               </div>
-              <div className="text-lg font-bold text-teal-800">
+              <div className="text-lg font-bold text-teal-800 font-mono tabular-nums">
                 {residentWithdrawals.length} รายการ
-              </div>
-              <div className="text-[11px] text-slate-500 mt-0.5">
-                มูลค่า: ฿{residentWithdrawals.reduce((s, t) => s + (t.totalValue || 0), 0).toLocaleString()}
               </div>
             </div>
           </div>
@@ -373,23 +345,17 @@ export const ReportsPage: React.FC = () => {
                   <th className="p-2.5">ผู้แจ้ง</th>
                   <th className="p-2.5">ช่าง</th>
                   <th className="p-2.5">สถานะ</th>
-                  <th className="p-2.5 text-right">ค่าวัสดุ (บาท)</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 text-slate-800">
                 {filteredOrders.length === 0 ? (
                   <tr>
-                    <td colSpan={7} className="p-4 text-center text-slate-400">
+                    <td colSpan={6} className="p-4 text-center text-slate-400">
                       ไม่มีรายการแจ้งซ่อมในช่วงเวลาที่เลือก
                     </td>
                   </tr>
                 ) : (
-                  filteredOrders.map((wo) => {
-                    const cost = (wo.materialsUsed || []).reduce(
-                      (s, m) => s + (m.unitPrice || 0) * m.quantity,
-                      0
-                    );
-                    return (
+                  filteredOrders.map((wo) => (
                       <tr key={wo.id}>
                         <td className="p-2.5 font-mono font-bold text-indigo-900">{wo.id}</td>
                         <td className="p-2.5">{wo.building ? `${wo.building} ` : ''}{wo.floor && wo.floor !== '-' ? `ชั้น ${wo.floor} ` : ''}ห้อง {wo.room}</td>
@@ -397,12 +363,8 @@ export const ReportsPage: React.FC = () => {
                         <td className="p-2.5 text-slate-600">{wo.requesterName}</td>
                         <td className="p-2.5 text-slate-600">{wo.technicianName || '-'}</td>
                         <td className="p-2.5">{wo.status}</td>
-                        <td className="p-2.5 text-right font-bold">
-                          {cost > 0 ? cost.toLocaleString() : '-'}
-                        </td>
                       </tr>
-                    );
-                  })
+                    ))
                 )}
               </tbody>
             </table>

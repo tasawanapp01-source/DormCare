@@ -11,9 +11,9 @@ export interface UserProfile {
   role: UserRole; // ระดับสิทธิ์ (บทบาท) *
   propertyIds: string[]; // หอพักที่อนุญาตให้เข้าถึง *
   phone?: string; // เบอร์โทรศัพท์ติดต่อ
-  password?: string; // รหัสผ่านเริ่มต้น *
+  password?: string; // รหัสผ่านสำหรับเข้าสู่ระบบบัญชีผู้ใช้งาน
   isActive: boolean; // สถานะการใช้งาน
-  username?: string; // Optional legacy username
+  username?: string; // ชื่อผู้ใช้ (สำหรับระบบหลัก เช่น admin)
   email?: string;
   roomId?: string;
   building?: string;
@@ -42,7 +42,9 @@ export interface RepairCategory {
   id: string;
   name: string;
   isDefault?: boolean;
+  sortOrder?: number;
   createdAt?: string;
+  updatedAt?: string;
 }
 
 export type TicketCategory =
@@ -55,12 +57,6 @@ export type TicketCategory =
   | 'sanitary' // ความสะอาด/ขยะ
   | 'other' // อื่นๆ
   | string;
-
-export type TicketUrgency =
-  | 'low' // ทั่วไป (3-5 วัน)
-  | 'medium' // ปานกลาง (1-2 วัน)
-  | 'high' // เร่งด่วน (ภายใน 24 ชม.)
-  | 'emergency'; // ฉุกเฉิน (ทันที)
 
 export type TicketStatus =
   | 'pending' // รอรับงาน
@@ -77,7 +73,6 @@ export interface MaterialUsed {
   itemName: string;
   quantity: number;
   unit: string;
-  unitPrice?: number;
   withdrawnAt: string;
   withdrawnByName: string;
 }
@@ -106,7 +101,6 @@ export interface WorkOrder {
   title: string;
   category: TicketCategory;
   description: string;
-  urgency: TicketUrgency;
   images: string[]; // Max 2 base64 data URLs compressed to <= 150KB each
   status: TicketStatus;
   technicianUid?: string;
@@ -142,9 +136,21 @@ export interface InventoryItem {
   unit: string;
   quantity: number;
   minQuantity: number;
-  unitPrice: number;
   location: string;
   isActive: boolean;
+  imageUrl?: string; // Compressed base64 data URL (<=150KB) stored in Firestore
+  imageId?: string; // Reference to galleryImages document ID in Firestore File Store
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface GalleryImage {
+  id: string;
+  imageUrl: string;
+  fileName: string;
+  sizeKb: number;
+  uploadedByUid: string;
+  uploadedByName: string;
   createdAt: string;
   updatedAt: string;
 }
@@ -152,6 +158,7 @@ export interface InventoryItem {
 export type InventoryTransactionType =
   | 'receive' // รับเข้าคลัง
   | 'withdraw_work_order' // ช่างเบิกใช้ในใบงาน
+  | 'withdraw_general' // เบิกวัสดุนอกเหนือจากงานซ่อม
   | 'withdraw_resident' // ผู้พักอาศัยเบิกไม่มีใบงาน
   | 'return' // คืนวัสดุ
   | 'adjustment'; // ปรับปรุงยอดตรวจนับ
@@ -166,8 +173,6 @@ export interface InventoryTransaction {
   quantity: number;
   previousQuantity: number;
   newQuantity: number;
-  unitPrice: number;
-  totalValue: number;
   ticketId: string | null;
   reason: string;
   requesterUid?: string;

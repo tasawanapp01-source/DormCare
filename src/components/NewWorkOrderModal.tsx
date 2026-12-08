@@ -7,43 +7,43 @@ import React, { useState, useEffect } from 'react';
 import {
   X,
   Camera,
-  Upload,
-  AlertCircle,
-  CheckCircle2,
   Trash2,
   Sparkles,
   FolderPlus,
+  Lock,
+  ImagePlus,
 } from 'lucide-react';
 import { useAuth } from '../lib/authContext';
 import { useToast } from './Toast';
 import { createWorkOrder, subscribeRepairCategories } from '../lib/firestoreService';
 import { compressImage, MAX_IMAGES_PER_TICKET, MAX_IMAGE_SIZE_KB } from '../lib/imageCompression';
 import { validateWorkOrderInput } from '../lib/validation';
-import { TicketCategory, TicketUrgency, RepairCategory } from '../types';
+import { RepairCategory } from '../types';
+import { isStaff } from '../lib/permissions';
 import { ManageRepairCategoriesModal } from './ManageRepairCategoriesModal';
 
 interface NewWorkOrderModalProps {
   isOpen: boolean;
   onClose: () => void;
   onCreated?: (ticketId: string) => void;
+  defaultPropertyId?: string;
 }
 
 export const NewWorkOrderModal: React.FC<NewWorkOrderModalProps> = ({
   isOpen,
   onClose,
   onCreated,
+  defaultPropertyId,
 }) => {
-  const { userProfile, activeProperty } = useAuth();
+  const { userProfile, activeProperty, accessibleProperties } = useAuth();
   const { showToast } = useToast();
 
+  const [selectedPropertyId, setSelectedPropertyId] = useState<string>('');
   const [categories, setCategories] = useState<RepairCategory[]>([]);
-  const [category, setCategory] = useState<string>('ระบบประปา / สุขภัณฑ์ / ท่อตัน');
-  const [urgency, setUrgency] = useState<TicketUrgency>('medium');
+  const [category, setCategory] = useState<string>('');
   const [building, setBuilding] = useState(userProfile?.building || '-');
   const [room, setRoom] = useState(userProfile?.roomId || '');
   const [description, setDescription] = useState('');
-  const [requesterName, setRequesterName] = useState(userProfile?.displayName || '');
-  const [requesterPhone, setRequesterPhone] = useState(userProfile?.phone || '');
 
   const [images, setImages] = useState<Array<{ dataUrl: string; sizeKb: number }>>([]);
   const [isCompressing, setIsCompressing] = useState(false);
@@ -51,15 +51,40 @@ export const NewWorkOrderModal: React.FC<NewWorkOrderModalProps> = ({
   const [formErrors, setFormErrors] = useState<Record<string, string>>({});
   const [isManageCatOpen, setIsManageCatOpen] = useState(false);
 
+  const loggedInName = userProfile?.displayName || '';
+  const loggedInPhone = userProfile?.phone || '-';
+
   useEffect(() => {
     const unsub = subscribeRepairCategories((cats) => {
       setCategories(cats);
-      if (cats.length > 0 && !category) {
-        setCategory(cats[0].name);
+      if (cats.length > 0) {
+        setCategory((prev) => (prev && cats.some((c) => c.name === prev) ? prev : cats[0].name));
       }
     });
     return () => unsub();
-  }, [category]);
+  }, []);
+
+  useEffect(() => {
+    if (isOpen) {
+      const initialPropId =
+        defaultPropertyId || activeProperty?.id || accessibleProperties[0]?.id || '';
+      setSelectedPropertyId(initialPropId);
+      setBuilding(userProfile?.building || '-');
+      setRoom(userProfile?.roomId || '');
+      setDescription('');
+      setImages([]);
+      setFormErrors({});
+      if (categories.length > 0) {
+        setCategory(categories[0].name);
+      }
+    }
+  }, [isOpen, userProfile, defaultPropertyId, activeProperty?.id]);
+
+  useEffect(() => {
+    if (isOpen && !selectedPropertyId && accessibleProperties.length > 0) {
+      setSelectedPropertyId(defaultPropertyId || activeProperty?.id || accessibleProperties[0].id);
+    }
+  }, [isOpen, selectedPropertyId, accessibleProperties, defaultPropertyId, activeProperty?.id]);
 
   if (!isOpen) return null;
 
@@ -69,6 +94,7 @@ export const NewWorkOrderModal: React.FC<NewWorkOrderModalProps> = ({
 
     if (images.length + files.length > MAX_IMAGES_PER_TICKET) {
       showToast('error', 'จำนวนรูปเกินกำหนด', `สามารถแนบรูปภาพได้ไม่เกิน ${MAX_IMAGES_PER_TICKET} รูปเท่านั้น`);
+      e.target.value = '';
       return;
     }
 
@@ -97,9 +123,12 @@ export const NewWorkOrderModal: React.FC<NewWorkOrderModalProps> = ({
     setImages((prev) => prev.filter((_, idx) => idx !== index));
   };
 
+  const targetProperty =
+    accessibleProperties.find((p) => p.id === selectedPropertyId) || activeProperty;
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!activeProperty || !userProfile) {
+    if (!targetProperty || !userProfile) {
       showToast('error', 'ไม่สามารถบันทึกได้', 'กรุณาเลือกหอพักก่อนทำรายการ');
       return;
     }
@@ -109,7 +138,6 @@ export const NewWorkOrderModal: React.FC<NewWorkOrderModalProps> = ({
       building,
       room,
       description,
-      urgency,
       imagesCount: images.length,
     });
 
@@ -125,17 +153,16 @@ export const NewWorkOrderModal: React.FC<NewWorkOrderModalProps> = ({
     try {
       const trimmedDescription = description.trim();
       const ticketId = await createWorkOrder({
-        propertyId: activeProperty.id,
+        propertyId: targetProperty.id,
         building,
-        floor: '', // ลบ ชั้น ออกจากฟอร์ม
-        room,
+        floor: '',
+        room: room.trim(),
         requesterUid: userProfile.uid,
-        requesterName: requesterName || userProfile.displayName,
-        requesterPhone: requesterPhone || '-',
-        title: trimmedDescription, // นำ รายละเอียดอาการชำรุด ไปแทนหัวข้อการแจ้งซ่อม
+        requesterName: userProfile.displayName,
+        requesterPhone: userProfile.phone || '-',
+        title: trimmedDescription,
         category,
         description: trimmedDescription,
-        urgency,
         images: images.map((img) => img.dataUrl),
         status: 'pending',
         materialsUsed: [],
@@ -146,7 +173,7 @@ export const NewWorkOrderModal: React.FC<NewWorkOrderModalProps> = ({
       onClose();
     } catch (err: unknown) {
       console.error(err);
-      showToast('error', 'เกิดข้อผิดพลาดในการบันทึก', err instanceof Error ? err.message : 'ไม่สามารถเขียนข้อมูล Firestore ได้');
+      showToast('error', 'เกิดข้อผิดพลาดในการบันทึก', err instanceof Error ? err.message : 'ไม่สามารถเขียนข้อมูลลงฐานข้อมูลระบบได้');
     } finally {
       setIsSubmitting(false);
     }
@@ -160,10 +187,11 @@ export const NewWorkOrderModal: React.FC<NewWorkOrderModalProps> = ({
             <div>
               <h2 className="text-lg font-bold text-slate-900">แจ้งซ่อมใหม่ (New Maintenance Request)</h2>
               <p className="text-xs text-slate-500">
-                หอพัก: [{activeProperty?.code}] {activeProperty?.name}
+                หอพัก: {targetProperty ? `[${targetProperty.code}] ${targetProperty.name}` : 'กรุณาเลือกหอพัก'}
               </p>
             </div>
             <button
+              type="button"
               onClick={onClose}
               className="text-slate-400 hover:text-slate-600 p-1.5 rounded-lg transition-colors cursor-pointer"
             >
@@ -172,7 +200,104 @@ export const NewWorkOrderModal: React.FC<NewWorkOrderModalProps> = ({
           </div>
 
           <form onSubmit={handleSubmit} className="mt-4 space-y-4">
-            {/* รายละเอียดอาการชำรุด (นำมาแทนที่หัวข้อการแจ้งซ่อมเดิม) */}
+            {/* เลือกหอพัก (สำหรับผู้ดูแล/เจ้าหน้าที่ หรือกรณีเข้าถึงได้หลายหอพัก) */}
+            {(isStaff(userProfile) || accessibleProperties.length > 1) && accessibleProperties.length > 0 && (
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">
+                  หอพัก <span className="text-rose-500">*</span>
+                </label>
+                <select
+                  value={selectedPropertyId}
+                  onChange={(e) => setSelectedPropertyId(e.target.value)}
+                  required
+                  className="w-full text-sm p-2.5 rounded-xl border border-slate-300 bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                >
+                  {accessibleProperties.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      [{p.code}] {p.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
+
+            {/* 1. แนบรูปภาพ หรือรูปถ่ายจากกล้อง (ถ้ามี) */}
+            <div>
+              <div className="flex items-center justify-between mb-1.5 flex-wrap gap-1">
+                <label className="text-xs font-semibold text-slate-700 flex items-center gap-1.5">
+                  <Camera className="w-4 h-4 text-indigo-600" />
+                  แนบรูปภาพ หรือรูปถ่ายจากกล้อง (ถ้ามี)
+                  <span className="text-[11px] font-normal text-slate-500">
+                    (สูงสุด {MAX_IMAGES_PER_TICKET} รูป)
+                  </span>
+                </label>
+                <span className="text-[11px] text-slate-500 font-medium">
+                  บีบอัดอัตโนมัติ &le; {MAX_IMAGE_SIZE_KB} KB/รูป
+                </span>
+              </div>
+
+              {images.length > 0 && (
+                <div className="grid grid-cols-2 gap-3 mb-3">
+                  {images.map((img, idx) => (
+                    <div key={idx} className="relative rounded-2xl border border-slate-200 overflow-hidden group aspect-video bg-slate-100">
+                      <img src={img.dataUrl} alt={`Attached ${idx + 1}`} className="w-full h-full object-cover" />
+                      <div className="absolute bottom-1 left-1 bg-black/70 text-white text-[10px] px-1.5 py-0.5 rounded backdrop-blur-xs font-mono">
+                        {img.sizeKb} KB
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => removeImage(idx)}
+                        className="absolute top-1 right-1 p-1 bg-rose-600 text-white rounded-lg opacity-90 hover:opacity-100 transition-opacity cursor-pointer"
+                        title="ลบรูปภาพ"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {images.length < MAX_IMAGES_PER_TICKET && (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <label className="border-2 border-dashed border-slate-300 hover:border-indigo-500 rounded-2xl py-4 px-3 flex flex-col items-center justify-center text-center cursor-pointer transition-colors bg-slate-50 hover:bg-indigo-50/30">
+                    <ImagePlus className="w-6 h-6 text-indigo-500 mb-1" />
+                    <span className="text-xs font-semibold text-slate-700">
+                      {isCompressing ? 'กำลังบีบอัดภาพ...' : 'เลือกรูปภาพจากเครื่อง'}
+                    </span>
+                    <span className="text-[10px] text-slate-400 mt-0.5">JPEG, PNG หรือ WebP</span>
+                    <input
+                      type="file"
+                      accept="image/*"
+                      onChange={handleImageUpload}
+                      disabled={isCompressing}
+                      className="hidden"
+                    />
+                  </label>
+
+                  <label className="border-2 border-dashed border-slate-300 hover:border-indigo-500 rounded-2xl py-4 px-3 flex flex-col items-center justify-center text-center cursor-pointer transition-colors bg-slate-50 hover:bg-indigo-50/30">
+                    <Camera className="w-6 h-6 text-indigo-500 mb-1" />
+                    <span className="text-xs font-semibold text-slate-700">
+                      {isCompressing ? 'กำลังบีบอัดภาพ...' : 'ถ่ายรูปจากกล้อง'}
+                    </span>
+                    <span className="text-[10px] text-slate-400 mt-0.5">เปิดกล้องถ่ายภาพหน้างาน</span>
+                    <input
+                      type="file"
+                      accept="image/*"
+                      capture="environment"
+                      onChange={handleImageUpload}
+                      disabled={isCompressing}
+                      className="hidden"
+                    />
+                  </label>
+                </div>
+              )}
+
+              {formErrors.images && (
+                <p className="text-xs text-rose-500 mt-1">{formErrors.images}</p>
+              )}
+            </div>
+
+            {/* 2. รายละเอียดอาการชำรุด * */}
             <div>
               <label className="block text-xs font-semibold text-slate-700 mb-1">
                 รายละเอียดอาการชำรุด <span className="text-rose-500">*</span>
@@ -190,63 +315,7 @@ export const NewWorkOrderModal: React.FC<NewWorkOrderModalProps> = ({
               )}
             </div>
 
-            {/* Category & Urgency */}
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-              <div>
-                <div className="flex items-center justify-between mb-1">
-                  <label className="text-xs font-semibold text-slate-700">
-                    หมวดหมู่งานซ่อม <span className="text-rose-500">*</span>
-                  </label>
-                  <button
-                    type="button"
-                    onClick={() => setIsManageCatOpen(true)}
-                    className="text-[11px] font-medium text-indigo-600 hover:text-indigo-800 flex items-center gap-1 cursor-pointer"
-                    title="เพิ่ม ลบ แก้ไขหมวดหมู่งานซ่อม"
-                  >
-                    <FolderPlus className="w-3.5 h-3.5" /> จัดการหมวดหมู่
-                  </button>
-                </div>
-                <select
-                  value={category}
-                  onChange={(e) => {
-                    if (e.target.value === '__manage__') {
-                      setIsManageCatOpen(true);
-                    } else {
-                      setCategory(e.target.value);
-                    }
-                  }}
-                  className="w-full text-sm p-2.5 rounded-xl border border-slate-300 bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
-                >
-                  {categories.map((cat) => (
-                    <option key={cat.id} value={cat.name}>
-                      {cat.name}
-                    </option>
-                  ))}
-                  <option value="__manage__">+ จัดการ / เพิ่มหมวดหมู่งานซ่อม...</option>
-                </select>
-                {formErrors.category && (
-                  <p className="text-xs text-rose-500 mt-1">{formErrors.category}</p>
-                )}
-              </div>
-
-              <div>
-                <label className="block text-xs font-semibold text-slate-700 mb-1">
-                  ระดับความเร่งด่วน <span className="text-rose-500">*</span>
-                </label>
-                <select
-                  value={urgency}
-                  onChange={(e) => setUrgency(e.target.value as TicketUrgency)}
-                  className="w-full text-sm p-2.5 rounded-xl border border-slate-300 bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
-                >
-                  <option value="low">ทั่วไป (3 - 5 วัน)</option>
-                  <option value="medium">ปานกลาง (1 - 2 วัน)</option>
-                  <option value="high">เร่งด่วน (ภายใน 24 ชม.)</option>
-                  <option value="emergency">ฉุกเฉิน (ทันที เช่น ไฟช็อต/ท่อแตกน้ำท่วม)</option>
-                </select>
-              </div>
-            </div>
-
-            {/* เลขที่ห้อง / จุดที่เกิดปัญหา (ลบ ชั้น / รายละเอียดเพิ่มเติม ออกแล้ว) */}
+            {/* 3. เลขที่ห้อง / จุดที่เกิดปัญหา * */}
             <div>
               <label className="block text-xs font-semibold text-slate-700 mb-1">
                 เลขที่ห้อง / จุดที่เกิดปัญหา <span className="text-rose-500">*</span>
@@ -264,83 +333,85 @@ export const NewWorkOrderModal: React.FC<NewWorkOrderModalProps> = ({
               )}
             </div>
 
-            {/* Contact Details */}
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              <div>
-                <label className="block text-xs font-semibold text-slate-700 mb-1">
-                  ชื่อผู้แจ้ง
-                </label>
-                <input
-                  type="text"
-                  value={requesterName}
-                  onChange={(e) => setRequesterName(e.target.value)}
-                  required
-                  className="w-full text-sm p-2.5 rounded-xl border border-slate-300"
-                />
-              </div>
-              <div>
-                <label className="block text-xs font-semibold text-slate-700 mb-1">
-                  เบอร์โทรศัพท์ติดต่อ
-                </label>
-                <input
-                  type="tel"
-                  value={requesterPhone}
-                  onChange={(e) => setRequesterPhone(e.target.value)}
-                  placeholder="เช่น 081-234-5678"
-                  className="w-full text-sm p-2.5 rounded-xl border border-slate-300"
-                />
-              </div>
-            </div>
-
-            {/* Image Upload with Client-Side Compression */}
+            {/* 4. หมวดหมู่งานซ่อม * */}
             <div>
-              <div className="flex items-center justify-between mb-1.5">
-                <label className="text-xs font-semibold text-slate-700 flex items-center gap-1.5">
-                  <Camera className="w-4 h-4 text-indigo-600" />
-                  รูปภาพประกอบ (สูงสุด {MAX_IMAGES_PER_TICKET} รูป)
+              <div className="flex items-center justify-between mb-1">
+                <label className="text-xs font-semibold text-slate-700">
+                  หมวดหมู่งานซ่อม <span className="text-rose-500">*</span>
                 </label>
-                <span className="text-[11px] text-slate-500 font-medium">
-                  โควต้าฟรี: บีบอัดอัตโนมัติ &le; {MAX_IMAGE_SIZE_KB} KB/รูป
-                </span>
-              </div>
-
-              <div className="grid grid-cols-2 gap-3">
-                {images.map((img, idx) => (
-                  <div key={idx} className="relative rounded-2xl border border-slate-200 overflow-hidden group aspect-video bg-slate-100">
-                    <img src={img.dataUrl} alt={`Attached ${idx + 1}`} className="w-full h-full object-cover" />
-                    <div className="absolute bottom-1 left-1 bg-black/70 text-white text-[10px] px-1.5 py-0.5 rounded backdrop-blur-xs font-mono">
-                      {img.sizeKb} KB
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => removeImage(idx)}
-                      className="absolute top-1 right-1 p-1 bg-rose-600 text-white rounded-lg opacity-90 hover:opacity-100 transition-opacity cursor-pointer"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
-                ))}
-
-                {images.length < MAX_IMAGES_PER_TICKET && (
-                  <label className="border-2 border-dashed border-slate-300 hover:border-indigo-500 rounded-2xl aspect-video flex flex-col items-center justify-center p-3 text-center cursor-pointer transition-colors bg-slate-50 hover:bg-indigo-50/30">
-                    <Upload className="w-6 h-6 text-slate-400 group-hover:text-indigo-500 mb-1" />
-                    <span className="text-xs font-medium text-slate-600">
-                      {isCompressing ? 'กำลังบีบอัดภาพ...' : '+ เพิ่มรูปถ่าย'}
-                    </span>
-                    <span className="text-[10px] text-slate-400 mt-0.5">JPEG หรือ WebP</span>
-                    <input
-                      type="file"
-                      accept="image/*"
-                      onChange={handleImageUpload}
-                      disabled={isCompressing}
-                      className="hidden"
-                    />
-                  </label>
+                {isStaff(userProfile) && (
+                  <button
+                    type="button"
+                    onClick={() => setIsManageCatOpen(true)}
+                    className="text-[11px] font-medium text-indigo-600 hover:text-indigo-800 flex items-center gap-1 cursor-pointer"
+                    title="เพิ่ม ลบ แก้ไขหมวดหมู่งานซ่อม"
+                  >
+                    <FolderPlus className="w-3.5 h-3.5" /> จัดการหมวดหมู่
+                  </button>
                 )}
               </div>
-              {formErrors.images && (
-                <p className="text-xs text-rose-500 mt-1">{formErrors.images}</p>
+              <select
+                value={category}
+                onChange={(e) => {
+                  if (e.target.value === '__manage__' && isStaff(userProfile)) {
+                    setIsManageCatOpen(true);
+                  } else {
+                    setCategory(e.target.value);
+                  }
+                }}
+                required
+                className="w-full text-sm p-2.5 rounded-xl border border-slate-300 bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
+              >
+                {categories.map((cat) => (
+                  <option key={cat.id} value={cat.name}>
+                    {cat.name}
+                  </option>
+                ))}
+                {isStaff(userProfile) && (
+                  <option value="__manage__">+ จัดการ / เพิ่มหมวดหมู่งานซ่อม...</option>
+                )}
+              </select>
+              {formErrors.category && (
+                <p className="text-xs text-rose-500 mt-1">{formErrors.category}</p>
               )}
+            </div>
+
+            {/* 5. ชื่อผู้แจ้ง และ เบอร์โทรศัพท์ติดต่อ (ปิดการแก้ไข ใช้ข้อมูลจากการ login จากระบบ) */}
+            <div className="p-3.5 rounded-2xl bg-slate-50 border border-slate-200/80 space-y-2.5">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-semibold text-slate-700 flex items-center gap-1.5">
+                  <Lock className="w-3.5 h-3.5 text-slate-500" />
+                  ข้อมูลผู้แจ้ง (จากบัญชีที่เข้าสู่ระบบ)
+                </span>
+                <span className="text-[11px] text-slate-500">ไม่สามารถแก้ไขได้</span>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-600 mb-1">
+                    ชื่อผู้แจ้ง
+                  </label>
+                  <input
+                    type="text"
+                    value={loggedInName}
+                    readOnly
+                    disabled
+                    className="w-full text-sm p-2.5 rounded-xl border border-slate-200 bg-slate-100 text-slate-600 cursor-not-allowed"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-600 mb-1">
+                    เบอร์โทรศัพท์ติดต่อ
+                  </label>
+                  <input
+                    type="tel"
+                    value={loggedInPhone}
+                    readOnly
+                    disabled
+                    className="w-full text-sm p-2.5 rounded-xl border border-slate-200 bg-slate-100 text-slate-600 cursor-not-allowed"
+                  />
+                </div>
+              </div>
             </div>
 
             {/* Notice */}

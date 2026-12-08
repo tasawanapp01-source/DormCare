@@ -44,6 +44,12 @@ export function canChangeWorkOrderStatus(user: UserProfile | null, workOrder: Wo
   return user.role === 'admin' || user.role === 'staff';
 }
 
+export function canDeleteWorkOrder(user: UserProfile | null, workOrder: WorkOrder): boolean {
+  if (!user || !user.isActive) return false;
+  if (!canAccessProperty(user, workOrder.propertyId)) return false;
+  return user.role === 'admin' || user.role === 'staff';
+}
+
 export function canCloseWorkOrder(user: UserProfile | null, workOrder: WorkOrder): { allowed: boolean; reason?: string } {
   if (!user || !user.isActive) {
     return { allowed: false, reason: 'กรุณาเข้าสู่ระบบก่อนทำรายการ' };

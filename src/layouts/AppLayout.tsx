@@ -47,7 +47,7 @@ export const AppLayout: React.FC<AppLayoutProps> = ({
 
         {/* Footer */}
         <footer className="py-4 px-6 border-t border-slate-200 text-center text-xs text-slate-400 no-print">
-          DormCare — ระบบบริหารงานแจ้งซ่อมและคลังวัสดุสำหรับหอพัก (พัฒนาด้วย React + TypeScript + Firebase Spark Plan ฟรี 100%)
+          DormCare — ระบบบริหารงานแจ้งซ่อมและคลังวัสดุสำหรับหอพัก
         </footer>
       </div>
 

@@ -20,15 +20,29 @@ import {
   FileText,
   XCircle,
   ShieldAlert,
+  Building2,
+  Trash2,
+  Edit3,
+  RotateCcw,
+  Search,
+  Check,
+  X,
+  Tag,
+  Plus,
+  Minus,
 } from 'lucide-react';
 import { useAuth } from '../lib/authContext';
 import { useToast } from '../components/Toast';
 import { ConfirmModal } from '../components/ConfirmModal';
 import {
-  subscribeWorkOrders,
+  subscribeWorkOrderById,
   updateWorkOrderStatus,
-  withdrawInventoryItemAtomic,
+  deleteWorkOrder,
+  withdrawMultipleInventoryItemsAtomic,
   subscribeInventory,
+  subscribeInventoryCategories,
+  getStoredCategories,
+  DEFAULT_INVENTORY_CATEGORIES,
   getCategoryDisplayName,
 } from '../lib/firestoreService';
 import {
@@ -37,7 +51,27 @@ import {
   InventoryItem,
   ExternalContractorDetail,
 } from '../types';
-import { canChangeWorkOrderStatus, canCloseWorkOrder, isStaff, isAdmin } from '../lib/permissions';
+import { canChangeWorkOrderStatus, canCloseWorkOrder, canDeleteWorkOrder, canViewWorkOrder } from '../lib/permissions';
+
+const STATUS_OPTIONS: Array<{ value: TicketStatus; label: string }> = [
+  { value: 'pending', label: 'รอรับงาน' },
+  { value: 'accepted', label: 'รับงานแล้ว' },
+  { value: 'in_progress', label: 'กำลังซ่อม' },
+  { value: 'waiting_parts', label: 'รออะไหล่' },
+  { value: 'external_contractor', label: 'ส่งช่างนอก' },
+  { value: 'completed', label: 'เสร็จสิ้น' },
+  { value: 'cancelled', label: 'ยกเลิก' },
+];
+
+const STATUS_LABEL_MAP: Record<TicketStatus, string> = {
+  pending: 'รอรับงาน',
+  accepted: 'รับงานแล้ว',
+  in_progress: 'กำลังซ่อม',
+  waiting_parts: 'รออะไหล่',
+  external_contractor: 'ส่งช่างนอก',
+  completed: 'เสร็จสิ้น',
+  cancelled: 'ยกเลิก',
+};
 
 interface WorkOrderDetailPageProps {
   workOrderId: string;
@@ -48,11 +82,12 @@ export const WorkOrderDetailPage: React.FC<WorkOrderDetailPageProps> = ({
   workOrderId,
   onBack,
 }) => {
-  const { userProfile, activeProperty, activePropertyId } = useAuth();
+  const { userProfile, properties, accessibleProperties } = useAuth();
   const { showToast } = useToast();
 
   const [workOrder, setWorkOrder] = useState<WorkOrder | null>(null);
   const [inventoryItems, setInventoryItems] = useState<InventoryItem[]>([]);
+  const [inventoryCategories, setInventoryCategories] = useState<string[]>(() => getStoredCategories());
   const [isUpdating, setIsUpdating] = useState(false);
 
   // Inspection & Action form inputs
@@ -64,12 +99,18 @@ export const WorkOrderDetailPage: React.FC<WorkOrderDetailPageProps> = ({
   const [isContractorModalOpen, setIsContractorModalOpen] = useState(false);
   const [isCloseModalOpen, setIsCloseModalOpen] = useState(false);
   const [isCancelModalOpen, setIsCancelModalOpen] = useState(false);
+  const [isStatusModalOpen, setIsStatusModalOpen] = useState(false);
+  const [isDeleteModalOpen, setIsDeleteModalOpen] = useState(false);
   const [selectedImage, setSelectedImage] = useState<string | null>(null);
 
-  // Material withdrawal form
-  const [withdrawItemId, setWithdrawItemId] = useState('');
-  const [withdrawQuantity, setWithdrawQuantity] = useState(1);
-  const [withdrawReason, setWithdrawReason] = useState('');
+  // Edit status form
+  const [targetStatus, setTargetStatus] = useState<TicketStatus>('pending');
+  const [statusNote, setStatusNote] = useState('');
+
+  // Multi-item Material withdrawal form
+  const [withdrawCategoryFilter, setWithdrawCategoryFilter] = useState<string>('all');
+  const [withdrawSearch, setWithdrawSearch] = useState('');
+  const [withdrawCart, setWithdrawCart] = useState<Array<{ itemId: string; quantity: number }>>([]);
 
   // Contractor form
   const [contractorName, setContractorName] = useState('');
@@ -80,12 +121,11 @@ export const WorkOrderDetailPage: React.FC<WorkOrderDetailPageProps> = ({
   const [contractorPhone, setContractorPhone] = useState('');
   const [contractorOutcome, setContractorOutcome] = useState('');
 
-  // Subscribe to work order
+  // Subscribe to work order directly by ID (works across all dormitories)
   useEffect(() => {
-    if (!activePropertyId) return;
-    const unsub = subscribeWorkOrders(activePropertyId, userProfile, (orders) => {
-      const found = orders.find((o) => o.id === workOrderId);
-      if (found) {
+    if (!workOrderId || !userProfile) return;
+    const unsub = subscribeWorkOrderById(workOrderId, (found) => {
+      if (found && canViewWorkOrder(userProfile, found)) {
         setWorkOrder(found);
         setInspectionNotes(found.inspectionNotes || '');
         setActionTaken(found.actionTaken || '');
@@ -98,18 +138,36 @@ export const WorkOrderDetailPage: React.FC<WorkOrderDetailPageProps> = ({
           setContractorOutcome(found.externalContractor.outcome || '');
           setContractorPhone(found.externalContractor.contactPhone || '');
         }
+      } else {
+        setWorkOrder(null);
       }
-    });
-
-    const unsubInv = subscribeInventory(activePropertyId, (items) => {
-      setInventoryItems(items);
     });
 
     return () => {
       unsub();
-      unsubInv();
     };
-  }, [activePropertyId, workOrderId, userProfile]);
+  }, [workOrderId, userProfile]);
+
+  // Subscribe to all inventory items & categories from Inventory Management
+  useEffect(() => {
+    const unsubCats = subscribeInventoryCategories((cats) => {
+      setInventoryCategories(cats);
+    });
+    return () => unsubCats();
+  }, []);
+
+  useEffect(() => {
+    if (!userProfile) return;
+    const unsubInv = subscribeInventory('all', (items) => {
+      setInventoryItems(items);
+    });
+    return () => unsubInv();
+  }, [userProfile]);
+
+  const workOrderProperty =
+    properties.find((p) => p.id === workOrder?.propertyId) ||
+    accessibleProperties.find((p) => p.id === workOrder?.propertyId) ||
+    null;
 
   if (!workOrder) {
     return (
@@ -126,6 +184,7 @@ export const WorkOrderDetailPage: React.FC<WorkOrderDetailPageProps> = ({
   }
 
   const canEdit = canChangeWorkOrderStatus(userProfile, workOrder);
+  const canDelete = canDeleteWorkOrder(userProfile, workOrder);
 
   // Status handlers
   const handleAcceptTicket = async () => {
@@ -211,42 +270,103 @@ export const WorkOrderDetailPage: React.FC<WorkOrderDetailPageProps> = ({
     }
   };
 
-  // Atomic Material Withdrawal
+  const openWithdrawModal = () => {
+    setWithdrawCategoryFilter('all');
+    setWithdrawSearch('');
+    setWithdrawCart([]);
+    setIsWithdrawModalOpen(true);
+  };
+
+  const getWithdrawCartQty = (itemId: string) =>
+    withdrawCart.find((c) => c.itemId === itemId)?.quantity || 0;
+
+  const handleAddWithdrawCartItem = (item: InventoryItem) => {
+    setWithdrawCart((prev) => {
+      const existing = prev.find((c) => c.itemId === item.id);
+      if (existing) {
+        if (existing.quantity >= item.quantity) {
+          showToast('info', 'ถึงจำนวนสูงสุดในคลังแล้ว', `${item.name} คงเหลือ ${item.quantity} ${item.unit}`);
+          return prev;
+        }
+        return prev.map((c) =>
+          c.itemId === item.id ? { ...c, quantity: c.quantity + 1 } : c
+        );
+      }
+      return [...prev, { itemId: item.id, quantity: 1 }];
+    });
+  };
+
+  const handleUpdateWithdrawCartQty = (itemId: string, nextQty: number, maxStock: number) => {
+    if (nextQty <= 0) {
+      setWithdrawCart((prev) => prev.filter((c) => c.itemId !== itemId));
+      return;
+    }
+    const clamped = Math.min(nextQty, maxStock);
+    setWithdrawCart((prev) =>
+      prev.map((c) => (c.itemId === itemId ? { ...c, quantity: clamped } : c))
+    );
+  };
+
+  const handleRemoveWithdrawCartItem = (itemId: string) => {
+    setWithdrawCart((prev) => prev.filter((c) => c.itemId !== itemId));
+  };
+
+  // Atomic Multi-Item Material Withdrawal
   const handleConfirmWithdraw = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!userProfile || !activeProperty) return;
+    if (!userProfile || !workOrder) return;
 
-    const selectedItem = inventoryItems.find((i) => i.id === withdrawItemId);
-    if (!selectedItem) {
-      showToast('error', 'เลือกพัสดุ', 'กรุณาเลือกรายการวัสดุที่ต้องการเบิก');
+    if (withdrawCart.length === 0) {
+      showToast('error', 'เลือกพัสดุ', 'กรุณาเลือกรายการวัสดุที่ต้องการเบิกอย่างน้อย 1 รายการ');
       return;
     }
 
-    if (withdrawQuantity <= 0 || withdrawQuantity > selectedItem.quantity) {
-      showToast('error', 'ยอดคงเหลือไม่พอ', `มีสต็อกเพียง ${selectedItem.quantity} ${selectedItem.unit}`);
-      return;
+    for (const entry of withdrawCart) {
+      const item = inventoryItems.find((i) => i.id === entry.itemId);
+      if (!item) {
+        showToast('error', 'ไม่พบพัสดุ', 'มีรายการพัสดุที่ไม่พบในระบบ กรุณาเลือกใหม่อีกครั้ง');
+        return;
+      }
+      if (entry.quantity <= 0 || entry.quantity > item.quantity) {
+        showToast(
+          'error',
+          'ยอดคงเหลือไม่พอ',
+          `${item.name} มีสต็อกเพียง ${item.quantity} ${item.unit}`
+        );
+        return;
+      }
     }
 
     setIsUpdating(true);
     try {
-      await withdrawInventoryItemAtomic({
-        propertyId: activeProperty.id,
-        itemId: selectedItem.id,
-        quantity: withdrawQuantity,
+      const withdrawn = await withdrawMultipleInventoryItemsAtomic({
+        propertyId: workOrder.propertyId,
+        items: withdrawCart,
         ticketId: workOrder.id,
         workOrder,
-        reason: withdrawReason || `เบิกใช้ในใบงาน ${workOrder.id}`,
+        reason: workOrder.id,
         type: 'withdraw_work_order',
         user: userProfile,
       });
 
-      showToast('success', 'เบิกวัสดุสำเร็จและตัดสต็อกทันที', `${selectedItem.name} จำนวน ${withdrawQuantity} ${selectedItem.unit}`);
+      const summaryText = withdrawn
+        .map((w) => `${w.itemName} (${w.quantity} ${w.unit})`)
+        .join(', ');
+
+      showToast(
+        'success',
+        `เบิกวัสดุสำเร็จ ${withdrawn.length} รายการ (ตัดสต็อกทันที)`,
+        `${summaryText} · ใบงาน ${workOrder.id}`
+      );
       setIsWithdrawModalOpen(false);
-      setWithdrawItemId('');
-      setWithdrawQuantity(1);
-      setWithdrawReason('');
+      setWithdrawCart([]);
+      setWithdrawSearch('');
     } catch (err: unknown) {
-      showToast('error', 'การเบิกล้มเหลว', err instanceof Error ? err.message : 'สต็อกไม่พอหรือเกิดข้อผิดพลาด');
+      showToast(
+        'error',
+        'การเบิกล้มเหลว',
+        err instanceof Error ? err.message : 'สต็อกไม่พอหรือเกิดข้อผิดพลาด'
+      );
     } finally {
       setIsUpdating(false);
     }
@@ -302,29 +422,104 @@ export const WorkOrderDetailPage: React.FC<WorkOrderDetailPageProps> = ({
     }
   };
 
-  const totalMaterialCost = (workOrder.materialsUsed || []).reduce(
-    (sum, m) => sum + (m.unitPrice || 0) * m.quantity,
-    0
-  );
+  const openStatusModal = () => {
+    setTargetStatus(workOrder.status);
+    setStatusNote('');
+    setIsStatusModalOpen(true);
+  };
+
+  const handleChangeStatusSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!userProfile) return;
+    if (targetStatus === workOrder.status) {
+      showToast('info', 'สถานะเดิมอยู่แล้ว', 'กรุณาเลือกสถานะใหม่ที่ต้องการเปลี่ยน');
+      return;
+    }
+
+    setIsUpdating(true);
+    try {
+      const fromLabel = STATUS_LABEL_MAP[workOrder.status] || workOrder.status;
+      const toLabel = STATUS_LABEL_MAP[targetStatus] || targetStatus;
+      const noteText =
+        statusNote.trim() || `เจ้าหน้าที่แก้ไขสถานะใบงานจาก "${fromLabel}" เป็น "${toLabel}"`;
+
+      const extraUpdates: Partial<WorkOrder> = {};
+      if (targetStatus === 'accepted' && !workOrder.technicianUid) {
+        extraUpdates.technicianUid = userProfile.uid;
+        extraUpdates.technicianName = userProfile.displayName;
+      }
+      if (
+        targetStatus !== 'cancelled' &&
+        targetStatus !== 'external_contractor' &&
+        (inspectionNotes.trim() !== (workOrder.inspectionNotes || '') ||
+          actionTaken.trim() !== (workOrder.actionTaken || ''))
+      ) {
+        extraUpdates.inspectionNotes = inspectionNotes.trim();
+        extraUpdates.actionTaken = actionTaken.trim();
+      }
+
+      await updateWorkOrderStatus(workOrder, targetStatus, noteText, userProfile, extraUpdates);
+      showToast('success', 'แก้ไขสถานะใบงานสำเร็จ', `เปลี่ยนสถานะเป็น "${toLabel}" เรียบร้อย`);
+      setIsStatusModalOpen(false);
+    } catch (err: unknown) {
+      showToast('error', 'ไม่สามารถแก้ไขสถานะได้', err instanceof Error ? err.message : 'Error');
+    } finally {
+      setIsUpdating(false);
+    }
+  };
+
+  const handleDeleteTicket = async () => {
+    if (!userProfile) return;
+    setIsUpdating(true);
+    try {
+      await deleteWorkOrder(workOrder, userProfile);
+      showToast('success', 'ลบใบแจ้งซ่อมสำเร็จ', `ลบใบงาน ${workOrder.id} ออกจากระบบแล้ว`);
+      setIsDeleteModalOpen(false);
+      onBack();
+    } catch (err: unknown) {
+      showToast('error', 'ไม่สามารถลบใบงานได้', err instanceof Error ? err.message : 'Error');
+    } finally {
+      setIsUpdating(false);
+    }
+  };
 
   return (
     <div className="space-y-6">
       {/* Top back button & Actions */}
-      <div className="flex items-center justify-between gap-4">
+      <div className="flex flex-wrap items-center justify-between gap-3">
         <button
           onClick={onBack}
-          className="inline-flex items-center gap-2 text-xs sm:text-sm font-semibold text-slate-600 hover:text-slate-900 bg-white px-3.5 py-2 rounded-xl border border-slate-200 transition-colors shadow-2xs"
+          className="inline-flex items-center gap-2 text-xs sm:text-sm font-semibold text-slate-600 hover:text-slate-900 bg-white px-3.5 py-2 rounded-xl border border-slate-200 transition-colors shadow-2xs cursor-pointer"
         >
           <ArrowLeft className="w-4 h-4" /> กลับหน้ารายการ
         </button>
 
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2 flex-wrap">
+          {canEdit && (
+            <button
+              type="button"
+              onClick={openStatusModal}
+              className="inline-flex items-center gap-1.5 text-xs font-semibold text-indigo-700 bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 px-3.5 py-2 rounded-xl transition-colors cursor-pointer"
+            >
+              <Edit3 className="w-3.5 h-3.5" /> แก้ไขสถานะใบงาน
+            </button>
+          )}
           {workOrder.status !== 'completed' && workOrder.status !== 'cancelled' && canEdit && (
             <button
+              type="button"
               onClick={() => setIsCancelModalOpen(true)}
-              className="text-xs font-medium text-rose-600 hover:bg-rose-50 px-3 py-2 rounded-xl transition-colors"
+              className="text-xs font-medium text-amber-700 hover:bg-amber-50 border border-amber-200 px-3 py-2 rounded-xl transition-colors cursor-pointer"
             >
               ยกเลิกใบงาน
+            </button>
+          )}
+          {canDelete && (
+            <button
+              type="button"
+              onClick={() => setIsDeleteModalOpen(true)}
+              className="inline-flex items-center gap-1.5 text-xs font-semibold text-rose-600 bg-rose-50 hover:bg-rose-100 border border-rose-200 px-3.5 py-2 rounded-xl transition-colors cursor-pointer"
+            >
+              <Trash2 className="w-3.5 h-3.5" /> ลบใบงาน
             </button>
           )}
         </div>
@@ -339,11 +534,14 @@ export const WorkOrderDetailPage: React.FC<WorkOrderDetailPageProps> = ({
               <span className="text-sm font-mono font-bold text-indigo-700 bg-indigo-50 px-3 py-1 rounded-lg border border-indigo-200">
                 {workOrder.id}
               </span>
+              {workOrderProperty && (
+                <span className="text-xs font-semibold px-2.5 py-1 rounded-full bg-indigo-50/70 text-indigo-800 border border-indigo-200/70 inline-flex items-center gap-1">
+                  <Building2 className="w-3.5 h-3.5 text-indigo-500" />
+                  [{workOrderProperty.code}] {workOrderProperty.name}
+                </span>
+              )}
               <span className="text-xs font-semibold px-2.5 py-1 rounded-full bg-slate-100 text-slate-700">
                 หมวด: {getCategoryDisplayName(workOrder.category)}
-              </span>
-              <span className="text-xs font-semibold px-2.5 py-1 rounded-full bg-rose-50 text-rose-700 border border-rose-200">
-                ความเร่งด่วน: {workOrder.urgency}
               </span>
             </div>
             <h1 className="text-xl sm:text-2xl font-extrabold text-slate-900 leading-snug">
@@ -356,14 +554,20 @@ export const WorkOrderDetailPage: React.FC<WorkOrderDetailPageProps> = ({
               className={`inline-block px-4 py-1.5 rounded-full text-xs font-bold ${
                 workOrder.status === 'completed'
                   ? 'bg-emerald-100 text-emerald-800'
+                  : workOrder.status === 'cancelled'
+                  ? 'bg-slate-200 text-slate-700'
                   : workOrder.status === 'pending'
                   ? 'bg-blue-100 text-blue-800'
+                  : workOrder.status === 'accepted'
+                  ? 'bg-indigo-100 text-indigo-800'
+                  : workOrder.status === 'waiting_parts'
+                  ? 'bg-purple-100 text-purple-800'
                   : workOrder.status === 'external_contractor'
                   ? 'bg-orange-100 text-orange-800'
                   : 'bg-amber-100 text-amber-800'
               }`}
             >
-              สถานะ: {workOrder.status.toUpperCase()}
+              สถานะ: {STATUS_LABEL_MAP[workOrder.status] || workOrder.status}
             </span>
             <div className="text-[11px] text-slate-400 mt-1">
               สร้างเมื่อ: {new Date(workOrder.createdAt).toLocaleDateString('th-TH', { hour: '2-digit', minute: '2-digit' })}
@@ -446,18 +650,18 @@ export const WorkOrderDetailPage: React.FC<WorkOrderDetailPageProps> = ({
         {/* Technician Workflow Section (Staff & Admin only) */}
         {canEdit && (
           <div className="p-6 rounded-3xl bg-indigo-50/40 border border-indigo-100 space-y-5">
-            <div className="flex items-center justify-between">
+            <div className="flex flex-wrap items-center justify-between gap-3">
               <h3 className="text-sm font-bold text-indigo-950 flex items-center gap-2">
                 <Wrench className="w-4 h-4 text-indigo-600" />
                 การดำเนินการของช่าง (Technician Operations)
               </h3>
-              <div className="flex items-center gap-2">
+              <div className="flex items-center gap-2 flex-wrap">
                 {workOrder.status === 'pending' && (
                   <button
                     type="button"
                     onClick={handleAcceptTicket}
                     disabled={isUpdating}
-                    className="px-4 py-2 text-xs font-bold text-white bg-blue-600 hover:bg-blue-700 rounded-xl shadow-xs transition-colors"
+                    className="px-4 py-2 text-xs font-bold text-white bg-blue-600 hover:bg-blue-700 rounded-xl shadow-xs transition-colors cursor-pointer"
                   >
                     กดรับงานใบนี้
                   </button>
@@ -467,7 +671,7 @@ export const WorkOrderDetailPage: React.FC<WorkOrderDetailPageProps> = ({
                     type="button"
                     onClick={handleStartRepair}
                     disabled={isUpdating}
-                    className="px-4 py-2 text-xs font-bold text-white bg-amber-600 hover:bg-amber-700 rounded-xl shadow-xs transition-colors"
+                    className="px-4 py-2 text-xs font-bold text-white bg-amber-600 hover:bg-amber-700 rounded-xl shadow-xs transition-colors cursor-pointer"
                   >
                     เริ่มลงมือซ่อม
                   </button>
@@ -476,29 +680,45 @@ export const WorkOrderDetailPage: React.FC<WorkOrderDetailPageProps> = ({
                   <>
                     <button
                       type="button"
-                      onClick={() => setIsWithdrawModalOpen(true)}
-                      className="px-3 py-2 text-xs font-semibold text-amber-800 bg-amber-100 hover:bg-amber-200 rounded-xl transition-colors flex items-center gap-1.5"
+                      onClick={openWithdrawModal}
+                      className="px-3 py-2 text-xs font-semibold text-amber-800 bg-amber-100 hover:bg-amber-200 rounded-xl transition-colors flex items-center gap-1.5 cursor-pointer"
                     >
                       <Boxes className="w-3.5 h-3.5" /> เบิกพัสดุในงานนี้
                     </button>
                     <button
                       type="button"
                       onClick={() => setIsContractorModalOpen(true)}
-                      className="px-3 py-2 text-xs font-semibold text-orange-800 bg-orange-100 hover:bg-orange-200 rounded-xl transition-colors flex items-center gap-1.5"
+                      className="px-3 py-2 text-xs font-semibold text-orange-800 bg-orange-100 hover:bg-orange-200 rounded-xl transition-colors flex items-center gap-1.5 cursor-pointer"
                     >
                       <ExternalLink className="w-3.5 h-3.5" /> ส่งช่างภายนอก
                     </button>
                     <button
                       type="button"
                       onClick={() => setIsCloseModalOpen(true)}
-                      className="px-4 py-2 text-xs font-bold text-white bg-emerald-600 hover:bg-emerald-700 rounded-xl shadow-xs transition-colors flex items-center gap-1.5"
+                      className="px-4 py-2 text-xs font-bold text-white bg-emerald-600 hover:bg-emerald-700 rounded-xl shadow-xs transition-colors flex items-center gap-1.5 cursor-pointer"
                     >
                       <CheckCircle2 className="w-3.5 h-3.5" /> ปิดงานซ่อม
                     </button>
                   </>
                 )}
+                <button
+                  type="button"
+                  onClick={openStatusModal}
+                  className="px-3.5 py-2 text-xs font-semibold text-indigo-700 bg-white hover:bg-indigo-100 border border-indigo-200 rounded-xl transition-colors flex items-center gap-1.5 cursor-pointer"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" /> แก้ไข / ย้อนกลับสถานะ
+                </button>
               </div>
             </div>
+
+            {(workOrder.status === 'completed' || workOrder.status === 'cancelled') && (
+              <div className="p-3.5 rounded-2xl bg-white/80 border border-indigo-200/80 text-xs text-slate-700 flex flex-wrap items-center justify-between gap-2">
+                <span>
+                  ใบงานนี้อยู่ในสถานะ <strong>{STATUS_LABEL_MAP[workOrder.status]}</strong> — เจ้าหน้าที่และผู้ดูแลสามารถกด{' '}
+                  <strong>แก้ไข / ย้อนกลับสถานะ</strong> เพื่อเปลี่ยนกลับไปดำเนินการต่อได้
+                </span>
+              </div>
+            )}
 
             {/* Inspection & Action input fields */}
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
@@ -549,9 +769,9 @@ export const WorkOrderDetailPage: React.FC<WorkOrderDetailPageProps> = ({
               <Boxes className="w-4 h-4 text-amber-600" />
               รายการพัสดุและอะไหล่ที่เบิกใช้ (ตัดสต็อกแล้ว)
             </h3>
-            {totalMaterialCost > 0 && (
-              <span className="text-xs font-bold text-slate-700 bg-slate-100 px-3 py-1 rounded-lg">
-                มูลค่าวัสดุรวม: {totalMaterialCost.toLocaleString()} บาท
+            {workOrder.materialsUsed && workOrder.materialsUsed.length > 0 && (
+              <span className="text-xs font-semibold text-slate-500 font-mono tabular-nums">
+                รวม {workOrder.materialsUsed.length} รายการ
               </span>
             )}
           </div>
@@ -568,9 +788,8 @@ export const WorkOrderDetailPage: React.FC<WorkOrderDetailPageProps> = ({
                     <th className="p-3">รหัสพัสดุ</th>
                     <th className="p-3">ชื่อรายการ</th>
                     <th className="p-3 text-right">จำนวนที่ใช้</th>
-                    <th className="p-3 text-right">ราคา/หน่วย</th>
-                    <th className="p-3 text-right">รวมเงิน</th>
                     <th className="p-3">ผู้เบิก</th>
+                    <th className="p-3">เวลาที่เบิก</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 text-slate-800">
@@ -578,16 +797,20 @@ export const WorkOrderDetailPage: React.FC<WorkOrderDetailPageProps> = ({
                     <tr key={idx} className="hover:bg-slate-50">
                       <td className="p-3 font-mono font-medium text-slate-600">{m.itemCode}</td>
                       <td className="p-3 font-medium">{m.itemName}</td>
-                      <td className="p-3 text-right font-bold">
+                      <td className="p-3 text-right font-bold font-mono tabular-nums">
                         {m.quantity} {m.unit}
                       </td>
-                      <td className="p-3 text-right text-slate-500">
-                        {m.unitPrice ? `${m.unitPrice.toLocaleString()} ฿` : '-'}
+                      <td className="p-3 text-slate-600">{m.withdrawnByName}</td>
+                      <td className="p-3 text-slate-400 font-mono tabular-nums text-[11px] whitespace-nowrap">
+                        {m.withdrawnAt
+                          ? new Date(m.withdrawnAt).toLocaleDateString('th-TH', {
+                              day: 'numeric',
+                              month: 'short',
+                              hour: '2-digit',
+                              minute: '2-digit',
+                            })
+                          : '-'}
                       </td>
-                      <td className="p-3 text-right font-bold text-slate-900">
-                        {m.unitPrice ? `${(m.unitPrice * m.quantity).toLocaleString()} ฿` : '-'}
-                      </td>
-                      <td className="p-3 text-slate-500">{m.withdrawnByName}</td>
                     </tr>
                   ))}
                 </tbody>
@@ -662,88 +885,330 @@ export const WorkOrderDetailPage: React.FC<WorkOrderDetailPageProps> = ({
         )}
       </div>
 
-      {/* Material Withdrawal Modal (Atomic Stock deduction) */}
-      {isWithdrawModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs no-print">
-          <div className="bg-white rounded-3xl max-w-md w-full p-6 shadow-2xl border border-slate-100">
-            <h3 className="text-base font-bold text-slate-900 mb-1 flex items-center gap-2">
-              <Boxes className="w-5 h-5 text-amber-600" />
-              เบิกพัสดุสำหรับใบแจ้งซ่อมนี้
-            </h3>
-            <p className="text-xs text-slate-500 mb-4">
-              ระบบจะหักยอดสต็อกแบบ Real-time Atomic Transaction และลงบันทึกในใบงาน {workOrder.id}
-            </p>
+      {/* Multi-Item Material Withdrawal Modal (Connected to Shared Inventory Management) */}
+      {isWithdrawModalOpen && (() => {
+        const activeItemsInSystem = inventoryItems.filter(
+          (item) => item.isActive !== false && item.quantity > 0
+        );
 
-            <form onSubmit={handleConfirmWithdraw} className="space-y-4">
-              <div>
-                <label className="block text-xs font-semibold text-slate-700 mb-1">
-                  เลือกรายการพัสดุ <span className="text-rose-500">*</span>
-                </label>
-                <select
-                  value={withdrawItemId}
-                  onChange={(e) => setWithdrawItemId(e.target.value)}
-                  required
-                  className="w-full text-xs p-2.5 rounded-xl border border-slate-300 bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
-                >
-                  <option value="">-- กรุณาเลือกรายการ --</option>
-                  {inventoryItems
-                    .filter((item) => item.quantity > 0)
-                    .map((item) => (
-                      <option key={item.id} value={item.id}>
-                        [{item.itemCode}] {item.name} (คงเหลือ: {item.quantity} {item.unit})
-                      </option>
-                    ))}
-                </select>
-              </div>
+        const allWithdrawCategories = Array.from(
+          new Set([
+            ...DEFAULT_INVENTORY_CATEGORIES,
+            ...inventoryCategories,
+            ...activeItemsInSystem.map((i) => i.category),
+          ])
+        ).filter(Boolean);
 
-              <div>
-                <label className="block text-xs font-semibold text-slate-700 mb-1">
-                  จำนวนที่ต้องการเบิก <span className="text-rose-500">*</span>
-                </label>
-                <input
-                  type="number"
-                  min="1"
-                  value={withdrawQuantity}
-                  onChange={(e) => setWithdrawQuantity(parseInt(e.target.value) || 1)}
-                  required
-                  className="w-full text-xs p-2.5 rounded-xl border border-slate-300 focus:outline-none focus:ring-2 focus:ring-indigo-500"
-                />
-              </div>
+        const availableWithdrawItems = activeItemsInSystem
+          .filter((item) => withdrawCategoryFilter === 'all' || item.category === withdrawCategoryFilter)
+          .filter((item) => {
+            if (!withdrawSearch.trim()) return true;
+            const q = withdrawSearch.toLowerCase();
+            return (
+              item.itemCode.toLowerCase().includes(q) ||
+              item.name.toLowerCase().includes(q) ||
+              item.category.toLowerCase().includes(q) ||
+              (item.location || '').toLowerCase().includes(q)
+            );
+          })
+          .sort((a, b) => (a.itemCode || '').localeCompare(b.itemCode || '', 'th'));
 
-              <div>
-                <label className="block text-xs font-semibold text-slate-700 mb-1">
-                  เหตุผล / จุดติดตั้ง
-                </label>
-                <input
-                  type="text"
-                  value={withdrawReason}
-                  onChange={(e) => setWithdrawReason(e.target.value)}
-                  placeholder={`ใช้ซ่อมในห้อง ${workOrder.room}`}
-                  className="w-full text-xs p-2.5 rounded-xl border border-slate-300"
-                />
-              </div>
+        const cartDetails = withdrawCart
+          .map((entry) => {
+            const item = inventoryItems.find((i) => i.id === entry.itemId);
+            if (!item) return null;
+            return { ...entry, item };
+          })
+          .filter((x): x is { itemId: string; quantity: number; item: InventoryItem } => Boolean(x));
 
-              <div className="flex justify-end gap-2 pt-2">
+        const totalUnits = cartDetails.reduce((sum, entry) => sum + entry.quantity, 0);
+
+        return (
+          <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs no-print overflow-y-auto">
+            <div className="bg-white rounded-3xl max-w-4xl w-full p-5 sm:p-6 shadow-2xl border border-slate-100 my-6 max-h-[92vh] flex flex-col">
+              {/* Modal Header */}
+              <div className="flex items-start justify-between gap-3 pb-4 border-b border-slate-100 shrink-0">
+                <div>
+                  <h3 className="text-base sm:text-lg font-bold text-slate-900 flex items-center gap-2">
+                    <Boxes className="w-5 h-5 text-amber-600" />
+                    เบิกพัสดุสำหรับใบแจ้งซ่อมนี้ (เลือกได้หลายรายการ)
+                  </h3>
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    เชื่อมต่อคลังวัสดุและอะไหล่กลาง (ใช้ร่วมกันทุกหอพัก) · ตัดสต็อกพร้อมกันในใบงาน{' '}
+                    <span className="font-mono font-bold text-indigo-700">{workOrder.id}</span>
+                  </p>
+                </div>
                 <button
                   type="button"
                   onClick={() => setIsWithdrawModalOpen(false)}
-                  disabled={isUpdating}
-                  className="px-4 py-2 text-xs font-medium text-slate-600 bg-slate-100 rounded-xl"
+                  className="text-slate-400 hover:text-slate-600 p-1.5 rounded-xl hover:bg-slate-100 cursor-pointer"
                 >
-                  ยกเลิก
-                </button>
-                <button
-                  type="submit"
-                  disabled={isUpdating}
-                  className="px-5 py-2 text-xs font-bold text-white bg-amber-600 hover:bg-amber-700 rounded-xl shadow-xs"
-                >
-                  {isUpdating ? 'กำลังตัดสต็อก...' : 'ยืนยันการเบิกพัสดุ'}
+                  <X className="w-4 h-4" />
                 </button>
               </div>
-            </form>
+
+              <form onSubmit={handleConfirmWithdraw} className="flex-1 overflow-y-auto pt-4 space-y-5">
+                <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
+                  {/* Left Pane: Category + Search + Catalog */}
+                  <div className="lg:col-span-7 space-y-3">
+                    <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5">
+                      {/* 1. เลือกหมวดพัสดุ */}
+                      <div className="sm:col-span-5">
+                        <label className="block text-xs font-semibold text-slate-700 mb-1">
+                          1. เลือกหมวดพัสดุ
+                        </label>
+                        <select
+                          value={withdrawCategoryFilter}
+                          onChange={(e) => setWithdrawCategoryFilter(e.target.value)}
+                          className="w-full text-xs p-2.5 rounded-xl border border-slate-300 bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                        >
+                          <option value="all">ทุกหมวดพัสดุ ({activeItemsInSystem.length})</option>
+                          {allWithdrawCategories.map((cat) => {
+                            const count = activeItemsInSystem.filter((i) => i.category === cat).length;
+                            return (
+                              <option key={cat} value={cat}>
+                                {cat} ({count})
+                              </option>
+                            );
+                          })}
+                        </select>
+                      </div>
+
+                      {/* 2. ค้นหารายการพัสดุ */}
+                      <div className="sm:col-span-7">
+                        <div className="flex items-center justify-between mb-1">
+                          <label className="block text-xs font-semibold text-slate-700">
+                            2. ค้นหาและเพิ่มรายการพัสดุ
+                          </label>
+                          <span className="text-[11px] text-slate-400 font-mono tabular-nums">
+                            พบ {availableWithdrawItems.length} รายการ
+                          </span>
+                        </div>
+                        <div className="relative">
+                          <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-3 pointer-events-none" />
+                          <input
+                            type="text"
+                            value={withdrawSearch}
+                            onChange={(e) => setWithdrawSearch(e.target.value)}
+                            placeholder="พิมพ์รหัสพัสดุ, ชื่อวัสดุ หรือที่เก็บ..."
+                            className="w-full text-xs pl-9 pr-8 py-2.5 rounded-xl border border-slate-300 bg-slate-50/70 focus:bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                          />
+                          {withdrawSearch && (
+                            <button
+                              type="button"
+                              onClick={() => setWithdrawSearch('')}
+                              className="absolute right-2.5 top-2.5 text-slate-400 hover:text-slate-600 cursor-pointer"
+                              title="ล้างคำค้นหา"
+                            >
+                              <X className="w-3.5 h-3.5" />
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* Item Catalog List */}
+                    <div className="max-h-72 overflow-y-auto rounded-2xl border border-slate-200 divide-y divide-slate-100 bg-white">
+                      {availableWithdrawItems.length === 0 ? (
+                        <div className="p-6 text-center text-xs text-amber-700 bg-amber-50/50">
+                          ไม่พบรายการพัสดุที่มีสต็อกคงเหลือตามหมวดหมู่หรือคำค้นหานี้
+                        </div>
+                      ) : (
+                        availableWithdrawItems.map((item) => {
+                          const qtyInCart = getWithdrawCartQty(item.id);
+                          const isSelected = qtyInCart > 0;
+                          return (
+                            <div
+                              key={item.id}
+                              className={`px-3 py-2.5 transition-colors flex items-center justify-between gap-2 ${
+                                isSelected ? 'bg-amber-50/70' : 'hover:bg-slate-50'
+                              }`}
+                            >
+                              <div className="min-w-0 flex-1">
+                                <div className="flex items-center gap-1.5 flex-wrap">
+                                  <span className="text-[11px] font-mono font-bold text-indigo-700">
+                                    {item.itemCode}
+                                  </span>
+                                  <span className="text-xs font-semibold text-slate-900 truncate">
+                                    {item.name}
+                                  </span>
+                                </div>
+                                <div className="text-[11px] text-slate-500 mt-0.5 flex items-center gap-2 flex-wrap">
+                                  <span className="inline-flex items-center gap-0.5">
+                                    <Tag className="w-2.5 h-2.5" /> {item.category}
+                                  </span>
+                                  {item.location && (
+                                    <>
+                                      <span aria-hidden="true">·</span>
+                                      <span>{item.location}</span>
+                                    </>
+                                  )}
+                                  <span aria-hidden="true">·</span>
+                                  <span className="font-semibold font-mono tabular-nums text-emerald-700">
+                                    เหลือ {item.quantity} {item.unit}
+                                  </span>
+                                </div>
+                              </div>
+
+                              <div className="shrink-0">
+                                {isSelected ? (
+                                  <div className="inline-flex items-center gap-1 bg-white border border-amber-300 rounded-xl p-0.5 shadow-2xs">
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        handleUpdateWithdrawCartQty(item.id, qtyInCart - 1, item.quantity)
+                                      }
+                                      className="w-6 h-6 rounded-lg text-slate-600 hover:bg-slate-100 flex items-center justify-center cursor-pointer"
+                                      title="ลดจำนวน"
+                                    >
+                                      <Minus className="w-3 h-3" />
+                                    </button>
+                                    <span className="w-7 text-center text-xs font-bold text-amber-800 font-mono tabular-nums">
+                                      {qtyInCart}
+                                    </span>
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        handleUpdateWithdrawCartQty(item.id, qtyInCart + 1, item.quantity)
+                                      }
+                                      disabled={qtyInCart >= item.quantity}
+                                      className="w-6 h-6 rounded-lg text-amber-700 hover:bg-amber-50 disabled:opacity-40 flex items-center justify-center cursor-pointer"
+                                      title="เพิ่มจำนวน"
+                                    >
+                                      <Plus className="w-3 h-3" />
+                                    </button>
+                                  </div>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    onClick={() => handleAddWithdrawCartItem(item)}
+                                    className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-amber-800 bg-amber-100/80 hover:bg-amber-200 rounded-xl transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                                  >
+                                    <Plus className="w-3.5 h-3.5" />
+                                    เพิ่ม
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+                          );
+                        })
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Right Pane: Selected Items + Quantity + Auto Ticket ID Reason */}
+                  <div className="lg:col-span-5 bg-slate-50/70 rounded-2xl border border-slate-200/80 p-4 space-y-4">
+                    <div className="flex items-center justify-between">
+                      <div>
+                        <h4 className="text-xs font-bold text-slate-900">
+                          3. รายการพัสดุที่จะเบิกและจำนวนที่ใช้
+                        </h4>
+                        <p className="text-[11px] text-slate-500 font-mono tabular-nums">
+                          เลือกแล้ว {cartDetails.length} รายการ · รวม {totalUnits} หน่วย
+                        </p>
+                      </div>
+                      {cartDetails.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => setWithdrawCart([])}
+                          className="text-[11px] font-semibold text-rose-600 hover:text-rose-700 cursor-pointer"
+                        >
+                          ล้างรายการ
+                        </button>
+                      )}
+                    </div>
+
+                    {cartDetails.length === 0 ? (
+                      <div className="p-6 rounded-xl border border-dashed border-slate-300 bg-white text-center text-xs text-slate-400">
+                        ยังไม่ได้เลือกพัสดุ — กด &quot;+ เพิ่ม&quot; จากรายการด้านซ้าย (เลือกได้มากกว่า 1 อย่าง)
+                      </div>
+                    ) : (
+                      <div className="space-y-2 max-h-56 overflow-y-auto pr-1">
+                        {cartDetails.map(({ item, quantity }) => (
+                          <div
+                            key={item.id}
+                            className="p-2.5 rounded-xl border border-slate-200 bg-white flex items-center justify-between gap-2"
+                          >
+                            <div className="min-w-0 flex-1">
+                              <div className="text-xs font-semibold text-slate-900 truncate">
+                                <span className="font-mono text-indigo-700 mr-1">{item.itemCode}</span>
+                                {item.name}
+                              </div>
+                              <div className="text-[11px] text-slate-500 font-mono tabular-nums">
+                                คงเหลือ {item.quantity} {item.unit}
+                              </div>
+                            </div>
+
+                            <div className="flex items-center gap-1.5 shrink-0">
+                              <input
+                                type="number"
+                                min={1}
+                                max={item.quantity}
+                                value={quantity}
+                                onChange={(e) =>
+                                  handleUpdateWithdrawCartQty(
+                                    item.id,
+                                    parseInt(e.target.value, 10) || 1,
+                                    item.quantity
+                                  )
+                                }
+                                className="w-16 text-xs text-center font-mono tabular-nums font-bold p-1.5 rounded-lg border border-slate-300 bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                              />
+                              <span className="text-[11px] text-slate-600 w-9 truncate">{item.unit}</span>
+                              <button
+                                type="button"
+                                onClick={() => handleRemoveWithdrawCartItem(item.id)}
+                                className="p-1 text-slate-400 hover:text-rose-600 rounded-lg hover:bg-rose-50 cursor-pointer"
+                                title="ลบรายการนี้"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+
+                    {/* 4. เหตุผลใช้รหัสแจ้งซ่อม */}
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-700 mb-1">
+                        4. เหตุผล (ใช้รหัสแจ้งซ่อมอัตโนมัติ)
+                      </label>
+                      <input
+                        type="text"
+                        value={workOrder.id}
+                        readOnly
+                        className="w-full text-xs p-2.5 rounded-xl border border-slate-200 bg-slate-100 text-slate-700 font-mono font-bold cursor-not-allowed"
+                      />
+                    </div>
+                  </div>
+                </div>
+
+                <div className="flex justify-end gap-2 pt-3 border-t border-slate-100">
+                  <button
+                    type="button"
+                    onClick={() => setIsWithdrawModalOpen(false)}
+                    disabled={isUpdating}
+                    className="px-4 py-2 text-xs font-medium text-slate-600 bg-slate-100 hover:bg-slate-200 rounded-xl cursor-pointer"
+                  >
+                    ยกเลิก
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={isUpdating || cartDetails.length === 0}
+                    className="px-5 py-2 text-xs font-bold text-white bg-amber-600 hover:bg-amber-700 disabled:opacity-50 rounded-xl shadow-xs cursor-pointer inline-flex items-center gap-1.5"
+                  >
+                    <Check className="w-3.5 h-3.5" />
+                    {isUpdating
+                      ? 'กำลังตัดสต็อก...'
+                      : `ยืนยันการเบิกพัสดุ (${cartDetails.length} รายการ)`}
+                  </button>
+                </div>
+              </form>
+            </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
 
       {/* External Contractor Modal */}
       {isContractorModalOpen && (
@@ -891,7 +1356,7 @@ export const WorkOrderDetailPage: React.FC<WorkOrderDetailPageProps> = ({
       <ConfirmModal
         isOpen={isCancelModalOpen}
         title="ยืนยันการยกเลิกใบแจ้งซ่อม"
-        message={`คุณต้องการยกเลิกใบแจ้งซ่อม ${workOrder.id} หรือไม่? รายการที่ยกเลิกจะไม่สามารถกลับมาดำเนินการต่อได้`}
+        message={`คุณต้องการยกเลิกใบแจ้งซ่อม ${workOrder.id} หรือไม่?`}
         confirmText="ยกเลิกใบงาน"
         cancelText="ย้อนกลับ"
         isDestructive={true}
@@ -899,6 +1364,85 @@ export const WorkOrderDetailPage: React.FC<WorkOrderDetailPageProps> = ({
         onConfirm={handleCancelTicket}
         onClose={() => setIsCancelModalOpen(false)}
       />
+
+      {/* Delete Ticket Modal */}
+      <ConfirmModal
+        isOpen={isDeleteModalOpen}
+        title="ยืนยันการลบใบแจ้งซ่อม"
+        message={`คุณต้องการลบใบแจ้งซ่อม ${workOrder.id} ออกจากระบบอย่างถาวรหรือไม่? การลบนี้ไม่สามารถกู้คืนได้`}
+        confirmText="ลบใบงานถาวร"
+        cancelText="ยกเลิก"
+        isDestructive={true}
+        isLoading={isUpdating}
+        onConfirm={handleDeleteTicket}
+        onClose={() => setIsDeleteModalOpen(false)}
+      />
+
+      {/* Edit / Revert Status Modal */}
+      {isStatusModalOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs no-print">
+          <div className="bg-white rounded-3xl max-w-md w-full p-6 shadow-2xl border border-slate-100">
+            <h3 className="text-base font-bold text-slate-900 mb-1 flex items-center gap-2">
+              <RotateCcw className="w-5 h-5 text-indigo-600" />
+              แก้ไข / ย้อนกลับสถานะใบงาน
+            </h3>
+            <p className="text-xs text-slate-500 mb-4">
+              เปลี่ยนสถานะของใบงาน <span className="font-mono font-bold text-slate-700">{workOrder.id}</span> (ปัจจุบัน: {STATUS_LABEL_MAP[workOrder.status]})
+            </p>
+
+            <form onSubmit={handleChangeStatusSubmit} className="space-y-4">
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">
+                  เลือกสถานะใหม่ <span className="text-rose-500">*</span>
+                </label>
+                <select
+                  value={targetStatus}
+                  onChange={(e) => setTargetStatus(e.target.value as TicketStatus)}
+                  required
+                  className="w-full text-sm p-2.5 rounded-xl border border-slate-300 bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                >
+                  {STATUS_OPTIONS.map((opt) => (
+                    <option key={opt.value} value={opt.value}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">
+                  หมายเหตุการแก้ไขสถานะ
+                </label>
+                <textarea
+                  rows={2}
+                  value={statusNote}
+                  onChange={(e) => setStatusNote(e.target.value)}
+                  placeholder="ระบุเหตุผลในการเปลี่ยนหรือย้อนกลับสถานะ (ถ้ามี)"
+                  className="w-full text-xs p-2.5 rounded-xl border border-slate-300 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                />
+              </div>
+
+              <div className="flex justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setIsStatusModalOpen(false)}
+                  disabled={isUpdating}
+                  className="px-4 py-2 text-xs font-medium text-slate-600 bg-slate-100 hover:bg-slate-200 rounded-xl cursor-pointer"
+                >
+                  ยกเลิก
+                </button>
+                <button
+                  type="submit"
+                  disabled={isUpdating}
+                  className="px-5 py-2 text-xs font-bold text-white bg-indigo-600 hover:bg-indigo-700 rounded-xl shadow-xs cursor-pointer"
+                >
+                  {isUpdating ? 'กำลังบันทึก...' : 'บันทึกสถานะ'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
 
       {/* Image Lightbox View */}
       {selectedImage && (

@@ -2,50 +2,52 @@
   "entities": {
     "UserProfile": {
       "title": "UserProfile",
-      "description": "User profile with role-based access for dorm maintenance system",
+      "description": "System user profile with role-based access for dorm maintenance system",
       "type": "object",
       "properties": {
-        "uid": { "type": "string" },
-        "username": { "type": "string" },
-        "password": { "type": "string" },
-        "email": { "type": "string" },
-        "displayName": { "type": "string" },
+        "uid": { "type": "string", "maxLength": 128 },
+        "username": { "type": "string", "maxLength": 80 },
+        "email": { "type": "string", "maxLength": 150 },
+        "password": { "type": "string", "maxLength": 128 },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 120 },
         "role": { "type": "string", "enum": ["admin", "staff", "resident"] },
         "propertyIds": { "type": "array" },
-        "phone": { "type": "string" },
-        "building": { "type": "string" },
-        "floor": { "type": "string" },
-        "roomId": { "type": "string" },
+        "phone": { "type": "string", "maxLength": 40 },
+        "building": { "type": "string", "maxLength": 50 },
+        "floor": { "type": "string", "maxLength": 20 },
+        "roomId": { "type": "string", "maxLength": 50 },
         "isActive": { "type": "boolean" },
         "createdAt": { "type": "string" },
         "updatedAt": { "type": "string" }
       },
-      "required": ["uid", "displayName", "role", "propertyIds"]
+      "required": ["uid", "displayName", "role", "propertyIds", "isActive", "createdAt"]
     },
     "Property": {
       "title": "Property",
       "description": "Dormitory property or branch details",
       "type": "object",
       "properties": {
-        "id": { "type": "string" },
-        "code": { "type": "string" },
-        "name": { "type": "string" },
+        "id": { "type": "string", "maxLength": 128 },
+        "code": { "type": "string", "minLength": 1, "maxLength": 30 },
+        "name": { "type": "string", "minLength": 1, "maxLength": 150 },
         "residentSelfWithdrawEnabled": { "type": "boolean" },
         "isActive": { "type": "boolean" },
         "createdAt": { "type": "string" },
         "updatedAt": { "type": "string" }
       },
-      "required": ["id", "code", "name"]
+      "required": ["id", "code", "name", "residentSelfWithdrawEnabled", "isActive", "createdAt", "updatedAt"]
     },
     "RepairCategory": {
       "title": "RepairCategory",
       "description": "Configurable repair category",
       "type": "object",
       "properties": {
-        "id": { "type": "string" },
-        "name": { "type": "string" },
+        "id": { "type": "string", "maxLength": 128 },
+        "name": { "type": "string", "minLength": 1, "maxLength": 120 },
         "isDefault": { "type": "boolean" },
-        "createdAt": { "type": "string" }
+        "sortOrder": { "type": "number" },
+        "createdAt": { "type": "string" },
+        "updatedAt": { "type": "string" }
       },
       "required": ["id", "name"]
     },
@@ -54,88 +56,150 @@
       "description": "Dorm repair request ticket",
       "type": "object",
       "properties": {
-        "id": { "type": "string" },
-        "docId": { "type": "string" },
-        "propertyId": { "type": "string" },
-        "building": { "type": "string" },
-        "floor": { "type": "string" },
-        "room": { "type": "string" },
-        "requesterUid": { "type": "string" },
-        "requesterName": { "type": "string" },
-        "requesterPhone": { "type": "string" },
-        "title": { "type": "string" },
-        "category": { "type": "string" },
-        "description": { "type": "string" },
-        "urgency": { "type": "string", "enum": ["low", "medium", "high", "emergency"] },
+        "id": { "type": "string", "maxLength": 128 },
+        "docId": { "type": "string", "maxLength": 128 },
+        "propertyId": { "type": "string", "maxLength": 128 },
+        "building": { "type": "string", "maxLength": 80 },
+        "floor": { "type": "string", "maxLength": 30 },
+        "room": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "requesterUid": { "type": "string", "maxLength": 128 },
+        "requesterName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "requesterPhone": { "type": "string", "maxLength": 40 },
+        "title": { "type": "string", "minLength": 1, "maxLength": 1500 },
+        "category": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "description": { "type": "string", "minLength": 1, "maxLength": 3000 },
+        "images": { "type": "array" },
         "status": { "type": "string", "enum": ["pending", "accepted", "in_progress", "waiting_parts", "external_contractor", "completed", "cancelled"] },
+        "technicianUid": { "type": "string", "maxLength": 128 },
+        "technicianName": { "type": "string", "maxLength": 120 },
+        "inspectionNotes": { "type": "string", "maxLength": 2000 },
+        "actionTaken": { "type": "string", "maxLength": 2000 },
+        "materialsUsed": { "type": "array" },
+        "externalContractor": { "type": "object" },
+        "closedAt": { "type": "string" },
+        "closedByUid": { "type": "string", "maxLength": 128 },
+        "closedByName": { "type": "string", "maxLength": 120 },
         "createdAt": { "type": "string" },
         "updatedAt": { "type": "string" },
         "expiresAt": { "type": "string" }
       },
-      "required": ["id", "propertyId", "room", "title", "category", "status"]
+      "required": ["id", "docId", "propertyId", "room", "requesterUid", "requesterName", "title", "category", "description", "images", "status", "materialsUsed", "createdAt", "updatedAt"]
+    },
+    "WorkOrderEvent": {
+      "title": "WorkOrderEvent",
+      "description": "Immutable work order status change audit event",
+      "type": "object",
+      "properties": {
+        "ticketId": { "type": "string", "maxLength": 128 },
+        "status": { "type": "string", "enum": ["pending", "accepted", "in_progress", "waiting_parts", "external_contractor", "completed", "cancelled"] },
+        "note": { "type": "string", "minLength": 1, "maxLength": 1000 },
+        "performedByUid": { "type": "string", "maxLength": 128 },
+        "performedByName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "timestamp": { "type": "string" }
+      },
+      "required": ["ticketId", "status", "note", "performedByUid", "performedByName", "timestamp"]
     },
     "InventoryItem": {
       "title": "InventoryItem",
       "description": "Spare parts and consumables in inventory",
       "type": "object",
       "properties": {
-        "id": { "type": "string" },
-        "propertyId": { "type": "string" },
-        "itemCode": { "type": "string" },
-        "name": { "type": "string" },
-        "category": { "type": "string" },
-        "unit": { "type": "string" },
+        "id": { "type": "string", "maxLength": 128 },
+        "propertyId": { "type": "string", "maxLength": 128 },
+        "itemCode": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "name": { "type": "string", "minLength": 1, "maxLength": 150 },
+        "category": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "unit": { "type": "string", "minLength": 1, "maxLength": 40 },
         "quantity": { "type": "number" },
         "minQuantity": { "type": "number" },
-        "unitPrice": { "type": "number" },
-        "location": { "type": "string" },
+        "location": { "type": "string", "maxLength": 120 },
         "isActive": { "type": "boolean" },
+        "imageUrl": { "type": "string", "maxLength": 300000 },
+        "imageId": { "type": "string", "maxLength": 128 },
         "createdAt": { "type": "string" },
         "updatedAt": { "type": "string" }
       },
-      "required": ["id", "propertyId", "itemCode", "name", "quantity"]
+      "required": ["id", "propertyId", "itemCode", "name", "category", "unit", "quantity", "minQuantity", "location", "isActive", "createdAt", "updatedAt"]
     },
     "InventoryTransaction": {
       "title": "InventoryTransaction",
       "description": "Stock movement audit log",
       "type": "object",
       "properties": {
-        "id": { "type": "string" },
-        "propertyId": { "type": "string" },
-        "itemId": { "type": "string" },
-        "itemCode": { "type": "string" },
-        "itemName": { "type": "string" },
-        "type": { "type": "string", "enum": ["receive", "withdraw_work_order", "withdraw_resident", "adjustment"] },
+        "id": { "type": "string", "maxLength": 128 },
+        "propertyId": { "type": "string", "maxLength": 128 },
+        "itemId": { "type": "string", "maxLength": 128 },
+        "itemCode": { "type": "string", "maxLength": 60 },
+        "itemName": { "type": "string", "maxLength": 150 },
+        "type": { "type": "string", "enum": ["receive", "withdraw_work_order", "withdraw_general", "withdraw_resident", "return", "adjustment"] },
         "quantity": { "type": "number" },
         "previousQuantity": { "type": "number" },
         "newQuantity": { "type": "number" },
-        "unitPrice": { "type": "number" },
-        "totalValue": { "type": "number" },
-        "ticketId": { "type": "string" },
-        "reason": { "type": "string" },
-        "performedByUid": { "type": "string" },
-        "performedByName": { "type": "string" },
+        "ticketId": { "type": "string", "maxLength": 128 },
+        "reason": { "type": "string", "maxLength": 500 },
+        "requesterUid": { "type": "string", "maxLength": 128 },
+        "requesterName": { "type": "string", "maxLength": 120 },
+        "requesterRoom": { "type": "string", "maxLength": 100 },
+        "performedByUid": { "type": "string", "maxLength": 128 },
+        "performedByName": { "type": "string", "maxLength": 120 },
         "createdAt": { "type": "string" }
       },
-      "required": ["id", "propertyId", "itemId", "type", "quantity"]
+      "required": ["id", "propertyId", "itemId", "itemCode", "itemName", "type", "quantity", "previousQuantity", "newQuantity", "reason", "performedByUid", "performedByName", "createdAt"]
+    },
+    "AuditLog": {
+      "title": "AuditLog",
+      "description": "System audit log entry",
+      "type": "object",
+      "properties": {
+        "propertyId": { "type": "string", "maxLength": 128 },
+        "action": { "type": "string", "maxLength": 100 },
+        "targetType": { "type": "string", "maxLength": 80 },
+        "targetId": { "type": "string", "maxLength": 128 },
+        "details": { "type": "string", "maxLength": 1000 },
+        "performedByUid": { "type": "string", "maxLength": 128 },
+        "performedByName": { "type": "string", "maxLength": 120 },
+        "timestamp": { "type": "string" }
+      },
+      "required": ["propertyId", "action", "targetType", "targetId", "details", "performedByUid", "performedByName", "timestamp"]
     },
     "SystemConfig": {
       "title": "SystemConfig",
       "description": "System metadata and configuration",
       "type": "object",
       "properties": {
-        "systemName": { "type": "string" },
-        "version": { "type": "string" },
+        "categories": { "type": "array" },
+        "systemName": { "type": "string", "maxLength": 200 },
+        "systemVersion": { "type": "string", "maxLength": 30 },
         "initializedAt": { "type": "string" },
         "lastSyncedAt": { "type": "string" },
-        "hasMockData": { "type": "boolean" }
+        "hasMockData": { "type": "boolean" },
+        "adminUsername": { "type": "string", "maxLength": 80 },
+        "status": { "type": "string", "maxLength": 40 },
+        "databaseBound": { "type": "boolean" },
+        "updatedAt": { "type": "string" }
       }
+    },
+    "GalleryImage": {
+      "title": "GalleryImage",
+      "description": "Compressed image stored in Firestore File Store and linkable to inventory materials",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "imageUrl": { "type": "string", "minLength": 1, "maxLength": 300000 },
+        "fileName": { "type": "string", "minLength": 1, "maxLength": 150 },
+        "sizeKb": { "type": "number" },
+        "uploadedByUid": { "type": "string", "maxLength": 128 },
+        "uploadedByName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "createdAt": { "type": "string" },
+        "updatedAt": { "type": "string" }
+      },
+      "required": ["id", "imageUrl", "fileName", "sizeKb", "uploadedByUid", "uploadedByName", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
     "/users/{userId}": {
       "schema": "UserProfile",
-      "description": "User accounts and authentication profiles"
+      "description": "System user accounts and role profiles"
     },
     "/properties/{propertyId}": {
       "schema": "Property",
@@ -161,9 +225,17 @@
       "schema": "InventoryTransaction",
       "description": "Inventory movement audit transactions"
     },
+    "/auditLogs/{logId}": {
+      "schema": "AuditLog",
+      "description": "Audit logs for administrative actions"
+    },
     "/systemConfig/{docId}": {
       "schema": "SystemConfig",
       "description": "System settings and metadata"
+    },
+    "/galleryImages/{imageId}": {
+      "schema": "GalleryImage",
+      "description": "Firestore File Store gallery images linked to inventory items"
     }
   }
 }

@@ -7,46 +7,63 @@ import React, { useState, useEffect } from 'react';
 import {
   ClipboardList,
   Search,
-  Filter,
   PlusCircle,
-  Calendar,
   Building,
-  AlertCircle,
-  Clock,
-  Wrench,
-  CheckCircle2,
-  ExternalLink,
+  Building2,
   ChevronRight,
   Eye,
   FolderPlus,
   Tag,
+  Trash2,
 } from 'lucide-react';
 import { useAuth } from '../lib/authContext';
-import { subscribeWorkOrders, subscribeRepairCategories, getCategoryDisplayName } from '../lib/firestoreService';
-import { WorkOrder, TicketStatus, TicketUrgency, RepairCategory } from '../types';
-import { isResident } from '../lib/permissions';
+import { useToast } from '../components/Toast';
+import { ConfirmModal } from '../components/ConfirmModal';
+import {
+  subscribeWorkOrders,
+  subscribeRepairCategories,
+  getCategoryDisplayName,
+  deleteWorkOrder,
+} from '../lib/firestoreService';
+import { WorkOrder, TicketStatus, RepairCategory } from '../types';
+import { isResident, isStaff, canDeleteWorkOrder } from '../lib/permissions';
 import { ManageRepairCategoriesModal } from '../components/ManageRepairCategoriesModal';
 
 interface WorkOrdersPageProps {
   onSelectWorkOrder: (workOrderId: string) => void;
-  onOpenNewModal: () => void;
+  onOpenNewModal: (propertyId?: string) => void;
 }
 
 export const WorkOrdersPage: React.FC<WorkOrdersPageProps> = ({
   onSelectWorkOrder,
   onOpenNewModal,
 }) => {
-  const { userProfile, activeProperty, activePropertyId } = useAuth();
+  const { userProfile, activeProperty, activePropertyId, properties, accessibleProperties } = useAuth();
+  const { showToast } = useToast();
+  const staffAccess = isStaff(userProfile);
+
   const [workOrders, setWorkOrders] = useState<WorkOrder[]>([]);
   const [repairCategories, setRepairCategories] = useState<RepairCategory[]>([]);
   const [isManageCatOpen, setIsManageCatOpen] = useState(false);
   const [loading, setLoading] = useState(true);
+  const [orderToDelete, setOrderToDelete] = useState<WorkOrder | null>(null);
+  const [isDeleting, setIsDeleting] = useState(false);
 
-  // Filters
+  // Filters: Admin & Staff default to 'all' (ทุกหอพักโดยไม่ต้องเลือกหอพัก), or can pick a specific dormitory
+  const [propertyFilter, setPropertyFilter] = useState<string>(() =>
+    staffAccess ? 'all' : activePropertyId
+  );
   const [searchQuery, setSearchQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState<string>('all');
-  const [urgencyFilter, setUrgencyFilter] = useState<string>('all');
   const [categoryFilter, setCategoryFilter] = useState<string>('all');
+
+  useEffect(() => {
+    if (staffAccess) {
+      setPropertyFilter((prev) => prev || 'all');
+    } else {
+      setPropertyFilter(activePropertyId || '');
+    }
+  }, [staffAccess, activePropertyId]);
 
   useEffect(() => {
     const unsubCats = subscribeRepairCategories((cats) => {
@@ -56,22 +73,50 @@ export const WorkOrdersPage: React.FC<WorkOrdersPageProps> = ({
   }, []);
 
   useEffect(() => {
-    if (!activePropertyId) return;
+    if (!userProfile) return;
+    const targetPropertyId = staffAccess ? propertyFilter : activePropertyId;
+    if (!targetPropertyId) {
+      setWorkOrders([]);
+      setLoading(false);
+      return;
+    }
+
     setLoading(true);
 
-    const unsubscribe = subscribeWorkOrders(activePropertyId, userProfile, (orders) => {
+    const unsubscribe = subscribeWorkOrders(targetPropertyId, userProfile, (orders) => {
       setWorkOrders(orders);
       setLoading(false);
     });
 
     return () => unsubscribe();
-  }, [activePropertyId, userProfile]);
+  }, [propertyFilter, activePropertyId, staffAccess, userProfile]);
+
+  const handleConfirmDelete = async () => {
+    if (!orderToDelete || !userProfile) return;
+    setIsDeleting(true);
+    try {
+      await deleteWorkOrder(orderToDelete, userProfile);
+      showToast('success', 'ลบใบแจ้งซ่อมสำเร็จ', `ลบใบงาน ${orderToDelete.id} ออกจากระบบแล้ว`);
+      setOrderToDelete(null);
+    } catch (err: unknown) {
+      showToast('error', 'ไม่สามารถลบใบงานได้', err instanceof Error ? err.message : 'Error');
+    } finally {
+      setIsDeleting(false);
+    }
+  };
+
+  const getPropertyInfo = (propId: string) =>
+    properties.find((p) => p.id === propId) || accessibleProperties.find((p) => p.id === propId);
+
+  const selectedProperty =
+    propertyFilter !== 'all' ? getPropertyInfo(propertyFilter) : activeProperty;
 
   const filteredOrders = workOrders.filter((wo) => {
     // Search
     if (searchQuery.trim()) {
       const q = searchQuery.toLowerCase();
       const catName = getCategoryDisplayName(wo.category, repairCategories).toLowerCase();
+      const prop = getPropertyInfo(wo.propertyId);
       const match =
         wo.id.toLowerCase().includes(q) ||
         wo.title.toLowerCase().includes(q) ||
@@ -79,17 +124,13 @@ export const WorkOrdersPage: React.FC<WorkOrdersPageProps> = ({
         catName.includes(q) ||
         wo.room.toLowerCase().includes(q) ||
         wo.requesterName.toLowerCase().includes(q) ||
+        (prop && (prop.name.toLowerCase().includes(q) || prop.code.toLowerCase().includes(q))) ||
         (wo.technicianName && wo.technicianName.toLowerCase().includes(q));
       if (!match) return false;
     }
 
     // Status
     if (statusFilter !== 'all' && wo.status !== statusFilter) {
-      return false;
-    }
-
-    // Urgency
-    if (urgencyFilter !== 'all' && wo.urgency !== urgencyFilter) {
       return false;
     }
 
@@ -103,19 +144,6 @@ export const WorkOrdersPage: React.FC<WorkOrdersPageProps> = ({
 
     return true;
   });
-
-  const getUrgencyBadge = (urgency: string) => {
-    switch (urgency) {
-      case 'emergency':
-        return <span className="px-2.5 py-1 rounded-full text-xs font-bold bg-rose-100 text-rose-800 border border-rose-200">🚨 ฉุกเฉิน</span>;
-      case 'high':
-        return <span className="px-2.5 py-1 rounded-full text-xs font-bold bg-orange-100 text-orange-800 border border-orange-200">เร่งด่วน</span>;
-      case 'medium':
-        return <span className="px-2.5 py-1 rounded-full text-xs font-medium bg-amber-100 text-amber-800">ปานกลาง</span>;
-      default:
-        return <span className="px-2.5 py-1 rounded-full text-xs font-medium bg-slate-100 text-slate-700">ทั่วไป</span>;
-    }
-  };
 
   const getStatusBadge = (status: TicketStatus) => {
     switch (status) {
@@ -148,22 +176,28 @@ export const WorkOrdersPage: React.FC<WorkOrdersPageProps> = ({
           <p className="text-xs sm:text-sm text-slate-500 mt-1">
             {isResident(userProfile)
               ? 'ตรวจสอบสถานะและประวัติการแจ้งซ่อมห้องพักของคุณ'
-              : `จัดการและรับงานซ่อมบำรุงประจำ [${activeProperty?.code}] ${activeProperty?.name}`}
+              : propertyFilter === 'all'
+              ? 'จัดการและรับงานซ่อมบำรุงจากทุกหอพัก'
+              : selectedProperty
+              ? `จัดการและรับงานซ่อมบำรุงประจำ [${selectedProperty.code}] ${selectedProperty.name}`
+              : 'จัดการและรับงานซ่อมบำรุง'}
           </p>
         </div>
 
         <div className="flex items-center gap-2 flex-wrap">
-          <button
-            onClick={() => setIsManageCatOpen(true)}
-            className="inline-flex items-center justify-center gap-1.5 px-4 py-2.5 text-xs sm:text-sm font-semibold text-slate-700 bg-white hover:bg-slate-50 border border-slate-200 rounded-2xl shadow-2xs transition-all cursor-pointer"
-            title="เพิ่ม ลบ แก้ไขหมวดหมู่งานซ่อม"
-          >
-            <FolderPlus className="w-4 h-4 text-indigo-600" />
-            หมวดหมู่งานซ่อม
-          </button>
+          {staffAccess && (
+            <button
+              onClick={() => setIsManageCatOpen(true)}
+              className="inline-flex items-center justify-center gap-1.5 px-4 py-2.5 text-xs sm:text-sm font-semibold text-slate-700 bg-white hover:bg-slate-50 border border-slate-200 rounded-2xl shadow-2xs transition-all cursor-pointer"
+              title="เพิ่ม ลบ แก้ไขหมวดหมู่งานซ่อม"
+            >
+              <FolderPlus className="w-4 h-4 text-indigo-600" />
+              หมวดหมู่งานซ่อม
+            </button>
+          )}
 
           <button
-            onClick={onOpenNewModal}
+            onClick={() => onOpenNewModal(staffAccess && propertyFilter !== 'all' ? propertyFilter : undefined)}
             className="inline-flex items-center justify-center gap-2 px-5 py-2.5 text-xs sm:text-sm font-bold text-white bg-indigo-600 hover:bg-indigo-700 rounded-2xl shadow-md shadow-indigo-600/30 transition-all cursor-pointer"
           >
             <PlusCircle className="w-4 h-4" />
@@ -182,16 +216,33 @@ export const WorkOrdersPage: React.FC<WorkOrdersPageProps> = ({
               type="text"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="ค้นหาตามเลขที่ใบงาน, อาการชำรุด, หมวดหมู่, ห้อง, ผู้แจ้ง, หรือช่าง..."
+              placeholder="ค้นหาตามเลขที่ใบงาน, อาการชำรุด, หอพัก, หมวดหมู่, ห้อง, ผู้แจ้ง, หรือช่าง..."
               className="w-full pl-10 pr-4 py-2.5 text-xs sm:text-sm rounded-xl border border-slate-300 focus:outline-none focus:ring-2 focus:ring-indigo-500 bg-slate-50/50"
             />
           </div>
 
-          {/* Filters: Category & Urgency */}
+          {/* Filters: Property (Admin/Staff) & Category */}
           <div className="flex gap-2 flex-wrap">
+            {staffAccess && (
+              <select
+                value={propertyFilter}
+                onChange={(e) => setPropertyFilter(e.target.value)}
+                aria-label="เลือกหอพัก"
+                className="text-xs py-2.5 px-3 rounded-xl border border-slate-300 bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500 font-medium text-slate-700"
+              >
+                <option value="all">หอพัก: ทุกหอพัก (ทั้งหมด)</option>
+                {accessibleProperties.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    [{p.code}] {p.name}
+                  </option>
+                ))}
+              </select>
+            )}
+
             <select
               value={categoryFilter}
               onChange={(e) => setCategoryFilter(e.target.value)}
+              aria-label="เลือกหมวดหมู่"
               className="text-xs py-2.5 px-3 rounded-xl border border-slate-300 bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
             >
               <option value="all">หมวดหมู่: ทั้งหมด</option>
@@ -200,18 +251,6 @@ export const WorkOrdersPage: React.FC<WorkOrdersPageProps> = ({
                   {c.name}
                 </option>
               ))}
-            </select>
-
-            <select
-              value={urgencyFilter}
-              onChange={(e) => setUrgencyFilter(e.target.value)}
-              className="text-xs py-2.5 px-3 rounded-xl border border-slate-300 bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
-            >
-              <option value="all">ความเร่งด่วน: ทั้งหมด</option>
-              <option value="emergency">ฉุกเฉิน</option>
-              <option value="high">เร่งด่วน</option>
-              <option value="medium">ปานกลาง</option>
-              <option value="low">ทั่วไป</option>
             </select>
           </div>
         </div>
@@ -237,6 +276,16 @@ export const WorkOrdersPage: React.FC<WorkOrdersPageProps> = ({
             }`}
           >
             รอรับงาน ({workOrders.filter((w) => w.status === 'pending').length})
+          </button>
+          <button
+            onClick={() => setStatusFilter('accepted')}
+            className={`px-3 py-1.5 rounded-xl whitespace-nowrap transition-colors ${
+              statusFilter === 'accepted'
+                ? 'bg-indigo-600 text-white font-semibold'
+                : 'bg-indigo-50 text-indigo-700 hover:bg-indigo-100'
+            }`}
+          >
+            รับงานแล้ว ({workOrders.filter((w) => w.status === 'accepted').length})
           </button>
           <button
             onClick={() => setStatusFilter('in_progress')}
@@ -278,85 +327,121 @@ export const WorkOrdersPage: React.FC<WorkOrdersPageProps> = ({
           >
             เสร็จสิ้น ({workOrders.filter((w) => w.status === 'completed').length})
           </button>
+          <button
+            onClick={() => setStatusFilter('cancelled')}
+            className={`px-3 py-1.5 rounded-xl whitespace-nowrap transition-colors ${
+              statusFilter === 'cancelled'
+                ? 'bg-slate-600 text-white font-semibold'
+                : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+            }`}
+          >
+            ยกเลิก ({workOrders.filter((w) => w.status === 'cancelled').length})
+          </button>
         </div>
       </div>
 
       {/* Work Orders List / Cards */}
-      {filteredOrders.length === 0 ? (
+      {loading ? (
+        <div className="bg-white rounded-3xl p-12 text-center border border-slate-200/80 shadow-xs">
+          <div className="w-8 h-8 border-4 border-indigo-500 border-t-transparent rounded-full animate-spin mx-auto mb-3" />
+          <p className="text-xs text-slate-500">กำลังโหลดรายการแจ้งซ่อม...</p>
+        </div>
+      ) : filteredOrders.length === 0 ? (
         <div className="bg-white rounded-3xl p-12 text-center border border-slate-200/80 shadow-xs">
           <ClipboardList className="w-12 h-12 text-slate-300 mx-auto mb-3" />
           <h3 className="text-base font-bold text-slate-800">ไม่พบรายการแจ้งซ่อม</h3>
           <p className="text-xs text-slate-500 mt-1 max-w-sm mx-auto">
-            {searchQuery || statusFilter !== 'all' || categoryFilter !== 'all'
+            {searchQuery || statusFilter !== 'all' || categoryFilter !== 'all' || (staffAccess && propertyFilter !== 'all')
               ? 'ลองปรับคำค้นหาหรือตัวกรองใหม่อีกครั้ง'
               : 'ยังไม่มีประวัติการแจ้งซ่อมในระบบ'}
           </p>
         </div>
       ) : (
         <div className="grid grid-cols-1 gap-3.5">
-          {filteredOrders.map((wo) => (
-            <div
-              key={wo.id}
-              onClick={() => onSelectWorkOrder(wo.id)}
-              className="bg-white rounded-2xl p-5 border border-slate-200/80 shadow-xs hover:shadow-md hover:border-indigo-300 transition-all cursor-pointer flex flex-col md:flex-row md:items-center justify-between gap-4"
-            >
-              <div className="min-w-0 flex-1 space-y-2">
-                <div className="flex items-center gap-2 flex-wrap">
-                  <span className="text-xs font-mono font-bold text-indigo-700 bg-indigo-50 px-2.5 py-0.5 rounded-md border border-indigo-200/60">
-                    {wo.id}
-                  </span>
-                  <span className="text-xs font-medium px-2.5 py-0.5 rounded-md bg-indigo-50/70 text-indigo-800 border border-indigo-100 flex items-center gap-1">
-                    <Tag className="w-3 h-3 text-indigo-500" />
-                    {getCategoryDisplayName(wo.category, repairCategories)}
-                  </span>
-                  {getUrgencyBadge(wo.urgency)}
-                  {getStatusBadge(wo.status)}
-                  <span className="text-xs text-slate-500 font-medium flex items-center gap-1">
-                    <Building className="w-3.5 h-3.5 text-slate-400" />
-                    {wo.building ? `${wo.building} ` : ''}{wo.floor && wo.floor !== '-' ? `ชั้น ${wo.floor} ` : ''}ห้อง {wo.room}
-                  </span>
+          {filteredOrders.map((wo) => {
+            const prop = getPropertyInfo(wo.propertyId);
+            return (
+              <div
+                key={wo.id}
+                onClick={() => onSelectWorkOrder(wo.id)}
+                className="bg-white rounded-2xl p-5 border border-slate-200/80 shadow-xs hover:shadow-md hover:border-indigo-300 transition-all cursor-pointer flex flex-col md:flex-row md:items-center justify-between gap-4"
+              >
+                <div className="min-w-0 flex-1 space-y-2">
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <span className="text-xs font-mono font-bold text-indigo-700 bg-indigo-50 px-2.5 py-0.5 rounded-md border border-indigo-200/60">
+                      {wo.id}
+                    </span>
+                    {prop && (
+                      <span className="text-xs font-semibold px-2.5 py-0.5 rounded-md bg-slate-100 text-slate-700 border border-slate-200/70 flex items-center gap-1">
+                        <Building2 className="w-3 h-3 text-slate-500" />
+                        [{prop.code}] {prop.name}
+                      </span>
+                    )}
+                    <span className="text-xs font-medium px-2.5 py-0.5 rounded-md bg-indigo-50/70 text-indigo-800 border border-indigo-100 flex items-center gap-1">
+                      <Tag className="w-3 h-3 text-indigo-500" />
+                      {getCategoryDisplayName(wo.category, repairCategories)}
+                    </span>
+                    {getStatusBadge(wo.status)}
+                    <span className="text-xs text-slate-500 font-medium flex items-center gap-1">
+                      <Building className="w-3.5 h-3.5 text-slate-400" />
+                      {wo.building && wo.building !== '-' ? `${wo.building} ` : ''}{wo.floor && wo.floor !== '-' ? `ชั้น ${wo.floor} ` : ''}ห้อง {wo.room}
+                    </span>
+                  </div>
+
+                  <h3 className="text-sm sm:text-base font-bold text-slate-900 hover:text-indigo-600 transition-colors">
+                    {wo.description || wo.title}
+                  </h3>
+
+                  {wo.title && wo.description && wo.title !== wo.description && (
+                    <p className="text-xs text-slate-500 line-clamp-1 leading-relaxed">
+                      {wo.title}
+                    </p>
+                  )}
+
+                  <div className="flex items-center gap-4 text-[11px] text-slate-400 flex-wrap">
+                    <span>ผู้แจ้ง: <strong className="text-slate-600">{wo.requesterName}</strong></span>
+                    <span>วันที่: {new Date(wo.createdAt).toLocaleDateString('th-TH', { hour: '2-digit', minute: '2-digit' })}</span>
+                    {wo.technicianName && (
+                      <span>ช่างผู้ดูแล: <strong className="text-slate-600">{wo.technicianName}</strong></span>
+                    )}
+                    {wo.images && wo.images.length > 0 && (
+                      <span className="text-indigo-600 font-semibold bg-indigo-50 px-2 py-0.5 rounded">
+                        มีภาพประกอบ ({wo.images.length})
+                      </span>
+                    )}
+                    {wo.materialsUsed && wo.materialsUsed.length > 0 && (
+                      <span className="text-amber-700 font-semibold bg-amber-50 px-2 py-0.5 rounded">
+                        เบิกพัสดุแล้ว ({wo.materialsUsed.length} รายการ)
+                      </span>
+                    )}
+                  </div>
                 </div>
 
-                <h3 className="text-sm sm:text-base font-bold text-slate-900 hover:text-indigo-600 transition-colors">
-                  {wo.description || wo.title}
-                </h3>
-
-                {wo.title && wo.description && wo.title !== wo.description && (
-                  <p className="text-xs text-slate-500 line-clamp-1 leading-relaxed">
-                    {wo.title}
-                  </p>
-                )}
-
-                <div className="flex items-center gap-4 text-[11px] text-slate-400 flex-wrap">
-                  <span>ผู้แจ้ง: <strong className="text-slate-600">{wo.requesterName}</strong></span>
-                  <span>วันที่: {new Date(wo.createdAt).toLocaleDateString('th-TH', { hour: '2-digit', minute: '2-digit' })}</span>
-                  {wo.technicianName && (
-                    <span>ช่างผู้ดูแล: <strong className="text-slate-600">{wo.technicianName}</strong></span>
+                <div className="shrink-0 flex items-center justify-end gap-2 pt-2 md:pt-0 border-t md:border-t-0 border-slate-100">
+                  {canDeleteWorkOrder(userProfile, wo) && (
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setOrderToDelete(wo);
+                      }}
+                      className="p-2 text-rose-600 bg-rose-50 hover:bg-rose-100 rounded-xl transition-colors cursor-pointer"
+                      title="ลบใบแจ้งซ่อม"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
                   )}
-                  {wo.images && wo.images.length > 0 && (
-                    <span className="text-indigo-600 font-semibold bg-indigo-50 px-2 py-0.5 rounded">
-                      มีภาพประกอบ ({wo.images.length})
-                    </span>
-                  )}
-                  {wo.materialsUsed && wo.materialsUsed.length > 0 && (
-                    <span className="text-amber-700 font-semibold bg-amber-50 px-2 py-0.5 rounded">
-                      เบิกพัสดุแล้ว ({wo.materialsUsed.length} รายการ)
-                    </span>
-                  )}
+                  <button
+                    type="button"
+                    className="px-3.5 py-2 text-xs font-semibold text-indigo-600 bg-indigo-50 hover:bg-indigo-100 rounded-xl transition-colors flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Eye className="w-3.5 h-3.5" /> รายละเอียด
+                  </button>
+                  <ChevronRight className="w-4 h-4 text-slate-300 hidden md:block" />
                 </div>
               </div>
-
-              <div className="shrink-0 flex items-center justify-end gap-2 pt-2 md:pt-0 border-t md:border-t-0 border-slate-100">
-                <button
-                  type="button"
-                  className="px-3.5 py-2 text-xs font-semibold text-indigo-600 bg-indigo-50 hover:bg-indigo-100 rounded-xl transition-colors flex items-center gap-1.5 cursor-pointer"
-                >
-                  <Eye className="w-3.5 h-3.5" /> รายละเอียด
-                </button>
-                <ChevronRight className="w-4 h-4 text-slate-300 hidden md:block" />
-              </div>
-            </div>
-          ))}
+            );
+          })}
         </div>
       )}
 
@@ -364,6 +449,23 @@ export const WorkOrdersPage: React.FC<WorkOrdersPageProps> = ({
       <ManageRepairCategoriesModal
         isOpen={isManageCatOpen}
         onClose={() => setIsManageCatOpen(false)}
+      />
+
+      {/* Delete Work Order Confirmation Modal */}
+      <ConfirmModal
+        isOpen={Boolean(orderToDelete)}
+        title="ยืนยันการลบใบแจ้งซ่อม"
+        message={
+          orderToDelete
+            ? `คุณต้องการลบใบแจ้งซ่อม ${orderToDelete.id} ออกจากระบบอย่างถาวรหรือไม่? การลบนี้ไม่สามารถกู้คืนได้`
+            : ''
+        }
+        confirmText="ลบใบงานถาวร"
+        cancelText="ยกเลิก"
+        isDestructive={true}
+        isLoading={isDeleting}
+        onConfirm={handleConfirmDelete}
+        onClose={() => setOrderToDelete(null)}
       />
     </div>
   );

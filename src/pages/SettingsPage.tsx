@@ -1,7 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import {
   Settings,
-  Flame,
   Clock,
   Download,
   ShieldCheck,
@@ -22,9 +21,11 @@ import { isFirebaseConfigured, getActiveFirebaseConfig } from '../lib/firebase';
 import { fetchTransactions, subscribeRepairCategories } from '../lib/firestoreService';
 import { RepairCategory } from '../types';
 import { ManageRepairCategoriesModal } from '../components/ManageRepairCategoriesModal';
+import { isAdmin } from '../lib/permissions';
 
 export const SettingsPage: React.FC = () => {
-  const { activeProperty, activePropertyId, syncSystemData } = useAuth();
+  const { userProfile, activeProperty, activePropertyId, syncSystemData } = useAuth();
+  const userIsAdmin = isAdmin(userProfile);
   const { showToast } = useToast();
   const [isExporting, setIsExporting] = useState(false);
   const [categories, setCategories] = useState<RepairCategory[]>([]);
@@ -50,7 +51,9 @@ export const SettingsPage: React.FC = () => {
         showToast(
           'success',
           'อัพโหลดข้อมูลระบบสำเร็จ',
-          `อัพโหลดผู้ดูแลระบบ, หอพักหลัก, และหมวดหมู่งานซ่อม ${result.uploadedCategoriesCount} รายการลง Firestore เรียบร้อย (ไม่มีข้อมูลตัวอย่าง)`
+          userIsAdmin
+            ? `อัพโหลดข้อมูลพื้นฐานและหมวดหมู่งานซ่อม ${result.uploadedCategoriesCount} รายการลงฐานข้อมูลเรียบร้อย (ไม่มีข้อมูลจำลอง)`
+            : `อัพโหลดหมวดหมู่งานซ่อม ${result.uploadedCategoriesCount} รายการลงฐานข้อมูลเรียบร้อย (ไม่มีข้อมูลจำลอง)`
         );
         setLastSyncResult(`ซิงค์ข้อมูลระบบล่าสุดเมื่อ: ${new Date().toLocaleTimeString('th-TH')}`);
       } else {
@@ -126,7 +129,9 @@ export const SettingsPage: React.FC = () => {
                 </span>
               </div>
               <p className="text-xs text-slate-500 mt-0.5">
-                อัพโหลดข้อมูลตั้งต้นระบบ (แอดมินหลัก, หอพักหลัก, หมวดหมู่งานซ่อมมาตรฐาน) ลงสู่ Cloud Firestore
+                {userIsAdmin
+                  ? 'อัพโหลดข้อมูลตั้งต้นระบบ (สถานะระบบและหมวดหมู่งานซ่อมมาตรฐาน) ลงสู่ฐานข้อมูลระบบ'
+                  : 'อัพโหลดข้อมูลตั้งต้นระบบ (หมวดหมู่งานซ่อมมาตรฐาน) ลงสู่ฐานข้อมูลระบบ'}
               </p>
             </div>
           </div>
@@ -142,16 +147,18 @@ export const SettingsPage: React.FC = () => {
         </div>
 
         {/* Details grid */}
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
+        <div className={`grid grid-cols-1 ${userIsAdmin ? 'sm:grid-cols-3' : 'sm:grid-cols-2'} gap-3 text-xs`}>
+          {userIsAdmin && (
+            <div className="p-3.5 rounded-2xl bg-slate-50 border border-slate-200/70">
+              <div className="text-slate-400 font-semibold text-[11px] mb-1">บัญชีผู้ดูแลระบบหลัก</div>
+              <div className="font-bold text-slate-800 truncate">ตรวจสอบรหัสผ่านจากฐานข้อมูล</div>
+              <div className="text-[10px] text-slate-400 mt-0.5">บัญชีระบบหลัก • คอลเลกชัน: users</div>
+            </div>
+          )}
           <div className="p-3.5 rounded-2xl bg-slate-50 border border-slate-200/70">
-            <div className="text-slate-400 font-semibold text-[11px] mb-1">บัญชีผู้ดูแลระบบหลัก</div>
-            <div className="font-bold text-slate-800">admin / 213894120</div>
-            <div className="text-[10px] text-slate-400 mt-0.5">คอลเลกชัน: users</div>
-          </div>
-          <div className="p-3.5 rounded-2xl bg-slate-50 border border-slate-200/70">
-            <div className="text-slate-400 font-semibold text-[11px] mb-1">หอพักหลักเริ่มต้น</div>
-            <div className="font-bold text-slate-800">[DORM-01] หอพักหลัก</div>
-            <div className="text-[10px] text-slate-400 mt-0.5">คอลเลกชัน: properties</div>
+            <div className="text-slate-400 font-semibold text-[11px] mb-1">สถานะหอพักในระบบ</div>
+            <div className="font-bold text-slate-800">จัดการข้อมูลหอพักจริง 100%</div>
+            <div className="text-[10px] text-slate-400 mt-0.5">คอลเลกชัน: properties (ไม่มีข้อมูลจำลอง)</div>
           </div>
           <div className="p-3.5 rounded-2xl bg-slate-50 border border-slate-200/70">
             <div className="text-slate-400 font-semibold text-[11px] mb-1">หมวดหมู่งานซ่อมมาตรฐาน</div>
@@ -181,12 +188,12 @@ export const SettingsPage: React.FC = () => {
       <div className="bg-white rounded-3xl p-6 sm:p-7 border border-slate-200/80 shadow-xs space-y-4">
         <div className="flex items-center justify-between pb-4 border-b border-slate-100">
           <div className="flex items-center gap-2.5">
-            <div className="w-9 h-9 rounded-xl bg-orange-50 text-orange-600 flex items-center justify-center">
-              <Flame className="w-5 h-5" />
+            <div className="w-9 h-9 rounded-xl bg-indigo-50 text-indigo-600 flex items-center justify-center">
+              <Database className="w-5 h-5" />
             </div>
             <div>
-              <h3 className="text-sm font-bold text-slate-900">การเชื่อมต่อ Firebase</h3>
-              <p className="text-xs text-slate-500">Spark Plan (No Credit Card Required)</p>
+              <h3 className="text-sm font-bold text-slate-900">การเชื่อมต่อฐานข้อมูลระบบ</h3>
+              <p className="text-xs text-slate-500">แผนใช้งานฟรี (No Credit Card Required)</p>
             </div>
           </div>
           <span
@@ -196,7 +203,7 @@ export const SettingsPage: React.FC = () => {
                 : 'bg-amber-100 text-amber-800'
             }`}
           >
-            {configured ? 'เชื่อมต่อฐานข้อมูลจริง' : 'โหมดทดลองใช้งาน (Sandbox Demo)'}
+            {configured ? 'เชื่อมต่อฐานข้อมูลจริง' : 'ยังไม่ได้กำหนดค่าฐานข้อมูล'}
           </span>
         </div>
 
@@ -204,7 +211,7 @@ export const SettingsPage: React.FC = () => {
           <div className="p-3.5 rounded-2xl bg-slate-50 border border-slate-200/70">
             <div className="text-slate-400 font-semibold mb-1">Project ID</div>
             <div className="font-mono font-bold text-slate-800">
-              {config?.projectId || 'ยังไม่ได้กำหนด (Sandbox)'}
+              {config?.projectId || 'ยังไม่ได้กำหนด'}
             </div>
           </div>
           <div className="p-3.5 rounded-2xl bg-slate-50 border border-slate-200/70">
@@ -221,7 +228,7 @@ export const SettingsPage: React.FC = () => {
           </div>
           <p className="leading-relaxed">
             ระบบไม่มีการเรียกใช้บริการที่ต้องเปิด Billing หรือผูกบัตรเครดิตใดๆ ทั้งสิ้น
-            โดยทำงานภายในขอบเขต Firestore Spark Plan ฟรี (50,000 Reads / วัน, 20,000 Writes / วัน)
+            โดยทำงานภายในขอบเขตโควต้าฟรีของฐานข้อมูล (50,000 Reads / วัน, 20,000 Writes / วัน)
             และจำกัดขนาดรูปภาพไม่เกิน 150 KB ต่อรูป เพื่อให้อยู่ภายใต้เพดานเอกสาร 1 MiB อย่างเคร่งครัด
           </p>
         </div>
@@ -282,7 +289,7 @@ export const SettingsPage: React.FC = () => {
             <div>
               <h3 className="text-sm font-bold text-slate-900">หมวดหมู่งานซ่อม (Repair Categories)</h3>
               <p className="text-xs text-slate-500">
-                เพิ่ม ลบ และแก้ไขหมวดหมู่งานซ่อมของระบบได้ตามต้องการ ({categories.length} หมวดหมู่)
+                เพิ่ม ลบ แก้ไข และจัดเรียงลำดับหมวดหมู่งานซ่อมของระบบได้ตามต้องการ ({categories.length} หมวดหมู่)
               </p>
             </div>
           </div>
@@ -296,11 +303,14 @@ export const SettingsPage: React.FC = () => {
         </div>
 
         <div className="flex flex-wrap gap-2 pt-1">
-          {categories.map((c) => (
+          {categories.map((c, idx) => (
             <span
               key={c.id}
-              className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl bg-slate-50 text-slate-700 border border-slate-200 text-xs font-medium"
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-slate-50 text-slate-700 border border-slate-200 text-xs font-medium"
             >
+              <span className="text-[10px] font-bold text-indigo-600 bg-indigo-50 px-1.5 py-0.5 rounded-md">
+                {idx + 1}
+              </span>
               <Tag className="w-3 h-3 text-indigo-500" />
               {c.name}
             </span>

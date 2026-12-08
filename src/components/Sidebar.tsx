@@ -9,6 +9,7 @@ import {
   LayoutDashboard,
   ClipboardList,
   Boxes,
+  PackageMinus,
   FileSpreadsheet,
   Users,
   Building2,
@@ -19,6 +20,7 @@ import {
   Shield,
   UserCheck,
   User,
+  Images,
 } from 'lucide-react';
 import { useAuth } from '../lib/authContext';
 import { isAdmin, isStaff, isResident } from '../lib/permissions';
@@ -36,7 +38,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   isMobileOpen,
   onCloseMobile,
 }) => {
-  const { userProfile, activeProperty, activePropertyId, properties, switchProperty, logout } = useAuth();
+  const { userProfile, activeProperty, activePropertyId, accessibleProperties, switchProperty, logout } = useAuth();
 
   const handleSelect = (tab: string) => {
     onSelectTab(tab);
@@ -63,6 +65,12 @@ export const Sidebar: React.FC<SidebarProps> = ({
       show: true,
     },
     {
+      id: 'material-withdraw',
+      label: 'เบิกวัสดุ (นอกงานซ่อม)',
+      icon: PackageMinus,
+      show: isStaff(userProfile) || isAdmin(userProfile),
+    },
+    {
       id: 'transactions',
       label: 'ประวัติการเบิก-รับวัสดุ',
       icon: History,
@@ -72,6 +80,12 @@ export const Sidebar: React.FC<SidebarProps> = ({
       id: 'reports',
       label: 'รายงาน & สถิติ',
       icon: FileSpreadsheet,
+      show: isStaff(userProfile) || isAdmin(userProfile),
+    },
+    {
+      id: 'gallery',
+      label: 'แกลลอรี่ภาพ',
+      icon: Images,
       show: isStaff(userProfile) || isAdmin(userProfile),
     },
     {
@@ -90,7 +104,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
       id: 'settings',
       label: 'ตั้งค่า & Health Check',
       icon: Settings,
-      show: true,
+      show: isStaff(userProfile) || isAdmin(userProfile),
     },
   ];
 
@@ -125,38 +139,40 @@ export const Sidebar: React.FC<SidebarProps> = ({
           </div>
         </div>
 
-        {/* Property Selector (Multi-property support) */}
-        {properties.length > 0 && (
-          <div className="p-4 border-b border-slate-800/80 bg-slate-950/40">
-            <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-400 mb-1.5 flex items-center justify-between">
-              <span>หอพักที่เลือก</span>
-              {properties.length > 1 && (
-                <span className="text-[10px] text-indigo-400 font-normal">เปลี่ยนได้</span>
-              )}
-            </div>
-
-            {isAdmin(userProfile) || isStaff(userProfile) || (userProfile && userProfile.propertyIds?.length > 1) ? (
-              <div className="relative">
-                <select
-                  value={activePropertyId}
-                  onChange={(e) => switchProperty(e.target.value)}
-                  className="w-full text-xs bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-white appearance-none cursor-pointer focus:outline-none focus:ring-2 focus:ring-indigo-500 pr-8 truncate font-medium"
-                >
-                  {properties.map((p) => (
-                    <option key={p.id} value={p.id}>
-                      [{p.code}] {p.name}
-                    </option>
-                  ))}
-                </select>
-                <ChevronDown className="w-4 h-4 text-slate-400 absolute right-2.5 top-2.5 pointer-events-none" />
-              </div>
-            ) : (
-              <div className="text-xs text-slate-200 font-medium truncate py-1 px-2 rounded-lg bg-slate-800/60 border border-slate-700/60">
-                {activeProperty ? `[${activeProperty.code}] ${activeProperty.name}` : 'กำลังโหลด...'}
-              </div>
+        {/* Property Selector (Permission-filtered multi-property support) */}
+        <div className="p-4 border-b border-slate-800/80 bg-slate-950/40">
+          <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-400 mb-1.5 flex items-center justify-between">
+            <span>หอพักที่เลือก</span>
+            {accessibleProperties.length > 1 && (
+              <span className="text-[10px] text-indigo-400 font-normal">เปลี่ยนได้</span>
             )}
           </div>
-        )}
+
+          {accessibleProperties.length > 1 ? (
+            <div className="relative">
+              <select
+                value={activePropertyId}
+                onChange={(e) => switchProperty(e.target.value)}
+                className="w-full text-xs bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-white appearance-none cursor-pointer focus:outline-none focus:ring-2 focus:ring-indigo-500 pr-8 truncate font-medium"
+              >
+                {accessibleProperties.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    [{p.code}] {p.name}
+                  </option>
+                ))}
+              </select>
+              <ChevronDown className="w-4 h-4 text-slate-400 absolute right-2.5 top-2.5 pointer-events-none" />
+            </div>
+          ) : accessibleProperties.length === 1 ? (
+            <div className="text-xs text-slate-200 font-medium truncate py-1.5 px-2.5 rounded-lg bg-slate-800/60 border border-slate-700/60">
+              {activeProperty ? `[${activeProperty.code}] ${activeProperty.name}` : 'กำลังโหลด...'}
+            </div>
+          ) : (
+            <div className="text-xs text-amber-300 font-medium py-1.5 px-2.5 rounded-lg bg-amber-950/50 border border-amber-800/50">
+              ยังไม่มีหอพักที่ได้รับสิทธิ์เข้าถึง
+            </div>
+          )}
+        </div>
 
         {/* Navigation Menu */}
         <nav className="flex-1 overflow-y-auto p-3 space-y-1">
